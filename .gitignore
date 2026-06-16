@@ -30,3 +30,5 @@ tmp/
 # OS/editor
 .DS_Store
 Thumbs.db
+
+CONTRIBUTING.md

@@ -92,7 +92,7 @@ Translate only a small beginning sample:
 epub-dual-language "path/to/book.epub" "English" --limit-units 30 --output "output/sample.dual.epub"
 ```
 
-Run without calling OpenRouter:
+Run without calling OpenRouter, for testing:
 
 ```bash
 epub-dual-language "path/to/book.epub" "English" --dry-run --limit-units 20
@@ -105,11 +105,11 @@ epub-dual-language INPUT_EPUB TARGET_LANGUAGE \
   --source-language German \
   --model google/gemini-3-flash-preview \
   --chunking tokens \
-  --max-tokens 6000 \
+  --max-tokens 4000 \
   --layout paragraph \
   --translation-style italic-muted \
   --translator-notes \
-  --limit-units 40 \
+  --limit-units 30 \
   --output output/sample.dual.epub
 ```
 

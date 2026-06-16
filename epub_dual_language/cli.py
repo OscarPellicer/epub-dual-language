@@ -7,7 +7,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .epub_processor import translate_epub
-from .openrouter import OpenRouterClient, OpenRouterConfig
+from .openrouter import BookContext, OpenRouterClient, OpenRouterConfig
 
 
 DEFAULT_MODEL = "google/gemini-3-flash-preview"
@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("OPENROUTER_API_KEY is required in .env or the environment.")
         client = OpenRouterClient(OpenRouterConfig(api_key=api_key, model=args.model))
 
-    def translate_batch(texts: list[str]) -> list[str]:
+    def translate_batch(texts: list[str], book_context: BookContext) -> list[str]:
         if client is None:
             return texts
         return client.translate_batch(
@@ -102,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             target_language=args.target_language,
             source_language=args.source_language,
             translator_notes=args.translator_notes,
+            book_context=book_context,
         )
 
     translated_count = translate_epub(
