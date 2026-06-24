@@ -10,6 +10,33 @@ import requests
 
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+TRANSLATION_ERROR_TEXT = "[TRANSLATION ERROR: This passage could not be translated.]"
+TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+class OpenRouterError(RuntimeError):
+    """Base error for classified OpenRouter failures."""
+
+
+class TransientOpenRouterError(OpenRouterError):
+    """A temporary transport or service failure that may succeed on retry."""
+
+
+class FatalOpenRouterError(OpenRouterError):
+    """A request failure that splitting cannot repair, such as authentication."""
+
+
+class BatchTranslationError(OpenRouterError):
+    """A model-output failure that may be isolated by splitting the batch."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_translations: dict[int, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.partial_translations = partial_translations or {}
 
 
 @dataclass(frozen=True)
@@ -22,6 +49,7 @@ class BookContext:
 class OpenRouterConfig:
     api_key: str
     model: str
+    fallback_model: str | None = None
     app_name: str = "epub-dual-language"
     site_url: str = "http://localhost"
     timeout_seconds: int = 120
@@ -43,12 +71,206 @@ class OpenRouterClient:
         if not texts:
             return []
 
+        try:
+            translations_by_id = self._request_batch_with_retries(
+                texts,
+                target_language,
+                source_language,
+                translator_notes,
+                book_context,
+            )
+        except BatchTranslationError as exc:
+            return self._recover_failed_batch(
+                texts,
+                target_language,
+                source_language,
+                translator_notes,
+                book_context,
+                exc,
+            )
+
+        missing_ids = [
+            index for index in range(len(texts)) if index not in translations_by_id
+        ]
+        if missing_ids:
+            _report(
+                f"Translation batch omitted {len(missing_ids)} item(s): {missing_ids}. "
+                "Requesting only the missing item(s)."
+            )
+            translations_by_id.update(
+                self._translate_selected_items(
+                    texts,
+                    missing_ids,
+                    target_language,
+                    source_language,
+                    translator_notes,
+                    book_context,
+                )
+            )
+        return [translations_by_id[index] for index in range(len(texts))]
+
+    def _recover_failed_batch(
+        self,
+        texts: list[str],
+        target_language: str,
+        source_language: str | None,
+        translator_notes: bool,
+        book_context: BookContext | None,
+        error: BatchTranslationError,
+    ) -> list[str]:
+        recovered = {
+            item_id: text
+            for item_id, text in error.partial_translations.items()
+            if 0 <= item_id < len(texts)
+        }
+        unresolved_ids = [
+            index for index in range(len(texts)) if index not in recovered
+        ]
+
+        if not unresolved_ids:
+            _report("Recovered every translation from an incomplete model response.")
+            return [recovered[index] for index in range(len(texts))]
+
+        if len(texts) == 1:
+            fallback = self.config.fallback_model
+            if fallback and fallback != self.config.model:
+                _report(
+                    f"Primary model failed for one item; trying fallback model {fallback!r}."
+                )
+                try:
+                    fallback_translations = self._request_batch_with_retries(
+                        texts,
+                        target_language,
+                        source_language,
+                        translator_notes,
+                        book_context,
+                        model=fallback,
+                    )
+                except BatchTranslationError as fallback_error:
+                    if 0 in fallback_error.partial_translations:
+                        return [fallback_error.partial_translations[0]]
+                    _report(f"Fallback model also rejected the item: {fallback_error}")
+                else:
+                    if 0 in fallback_translations:
+                        return [fallback_translations[0]]
+            _report(
+                "Translation failed for one item; inserting an error placeholder "
+                f"and continuing. Cause: {error}"
+            )
+            return [TRANSLATION_ERROR_TEXT]
+
+        if recovered:
+            _report(
+                f"Recovered {len(recovered)}/{len(texts)} item(s) from a malformed "
+                f"response; retrying only {len(unresolved_ids)} unresolved item(s)."
+            )
+            recovered.update(
+                self._translate_selected_items(
+                    texts,
+                    unresolved_ids,
+                    target_language,
+                    source_language,
+                    translator_notes,
+                    book_context,
+                )
+            )
+            return [recovered[index] for index in range(len(texts))]
+
+        midpoint = len(texts) // 2
+        left = texts[:midpoint]
+        right = texts[midpoint:]
+        _report(
+            f"Translation batch of {len(texts)} item(s) produced unusable output. "
+            f"Splitting into batches of {len(left)} and {len(right)} item(s). "
+            f"Cause: {error}"
+        )
+        return [
+            *self.translate_batch(
+                left,
+                target_language,
+                source_language,
+                translator_notes,
+                book_context,
+            ),
+            *self.translate_batch(
+                right,
+                target_language,
+                source_language,
+                translator_notes,
+                book_context,
+            ),
+        ]
+
+    def _translate_selected_items(
+        self,
+        texts: list[str],
+        item_ids: list[int],
+        target_language: str,
+        source_language: str | None,
+        translator_notes: bool,
+        book_context: BookContext | None,
+    ) -> dict[int, str]:
+        selected_texts = [texts[item_id] for item_id in item_ids]
+        selected_translations = self.translate_batch(
+            selected_texts,
+            target_language,
+            source_language,
+            translator_notes,
+            book_context,
+        )
+        return dict(zip(item_ids, selected_translations, strict=True))
+
+    def _request_batch_with_retries(
+        self,
+        texts: list[str],
+        target_language: str,
+        source_language: str | None,
+        translator_notes: bool,
+        book_context: BookContext | None,
+        *,
+        model: str | None = None,
+    ) -> dict[int, str]:
+        attempts = max(1, self.config.retries)
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._request_batch_once(
+                    texts,
+                    target_language,
+                    source_language,
+                    translator_notes,
+                    book_context,
+                    model=model,
+                )
+            except TransientOpenRouterError as exc:
+                if attempt == attempts:
+                    raise FatalOpenRouterError(
+                        f"OpenRouter remained unavailable after {attempts} attempt(s): {exc}"
+                    ) from exc
+                delay = 2 ** (attempt - 1)
+                _report(
+                    f"Temporary OpenRouter failure on attempt {attempt}/{attempts}: "
+                    f"{exc}. Retrying in {delay}s."
+                )
+                time.sleep(delay)
+        raise AssertionError("Retry loop exited unexpectedly.")
+
+    def _request_batch_once(
+        self,
+        texts: list[str],
+        target_language: str,
+        source_language: str | None,
+        translator_notes: bool,
+        book_context: BookContext | None,
+        *,
+        model: str | None = None,
+    ) -> dict[int, str]:
         payload = self._build_payload(
             texts,
             target_language,
             source_language,
             translator_notes,
             book_context,
+            model=model,
         )
         headers = {
             "Authorization": f"Bearer {self.config.api_key}",
@@ -57,88 +279,63 @@ class OpenRouterClient:
             "X-Title": self.config.app_name,
         }
 
-        last_error: Exception | None = None
-        for attempt in range(1, self.config.retries + 1):
-            try:
-                response = requests.post(
-                    OPENROUTER_URL,
-                    headers=headers,
-                    json=payload,
-                    timeout=self.config.timeout_seconds,
+        try:
+            response = requests.post(
+                OPENROUTER_URL,
+                headers=headers,
+                json=payload,
+                timeout=self.config.timeout_seconds,
+            )
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            raise TransientOpenRouterError(str(exc)) from exc
+        except requests.RequestException as exc:
+            raise FatalOpenRouterError(f"OpenRouter request failed: {exc}") from exc
+
+        if response.status_code in TRANSIENT_HTTP_STATUSES:
+            raise TransientOpenRouterError(
+                f"HTTP {response.status_code}: {_response_error_summary(response)}"
+            )
+        if not response.ok:
+            raise FatalOpenRouterError(
+                f"OpenRouter rejected the request with HTTP {response.status_code}: "
+                f"{_response_error_summary(response)}"
+            )
+
+        try:
+            choice = response.json()["choices"][0]
+            content = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise FatalOpenRouterError(
+                "OpenRouter returned an unexpected API response structure."
+            ) from exc
+
+        finish_reason = choice.get("finish_reason", "unknown")
+        try:
+            translations = parse_translation_response(
+                content,
+                expected_count=len(texts),
+            )
+        except (json.JSONDecodeError, ValueError) as exc:
+            partial = parse_partial_translation_response(
+                content,
+                expected_count=len(texts),
+            )
+            raise BatchTranslationError(
+                "Model returned incomplete or invalid translation JSON "
+                f"(finish_reason={finish_reason!r}, content_chars={len(content)}, "
+                f"recovered_items={len(partial)}).",
+                partial_translations=partial,
+            ) from exc
+
+        if finish_reason in {"content_filter", "error"}:
+            missing_count = len(texts) - len(translations)
+            if missing_count:
+                raise BatchTranslationError(
+                    f"Model stopped with finish_reason={finish_reason!r} and omitted "
+                    f"{missing_count} item(s).",
+                    partial_translations=translations,
                 )
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                translations_by_id = parse_translation_response(content, expected_count=len(texts))
-                missing_ids = [
-                    index for index in range(len(texts)) if index not in translations_by_id
-                ]
-                if missing_ids:
-                    _report(
-                        f"Translation batch returned {len(missing_ids)} missing "
-                        f"item id(s): {missing_ids}. Retrying those item(s) individually."
-                    )
-                    for missing_id in missing_ids:
-                        translations_by_id[missing_id] = self._translate_single(
-                            texts[missing_id],
-                            target_language,
-                            source_language,
-                            translator_notes,
-                            book_context,
-                        )
-                        _report(f"Recovered missing translation id {missing_id}.")
-                    _report("Recovered translation batch by repairing missing item ids.")
-                elif attempt > 1:
-                    _report(f"Translation batch recovered on attempt {attempt}.")
-                return [translations_by_id[index] for index in range(len(texts))]
-            except Exception as exc:  # noqa: BLE001 - retry and re-raise with context.
-                last_error = exc
-                if attempt < self.config.retries:
-                    _report(
-                        f"Translation batch attempt {attempt}/{self.config.retries} "
-                        f"failed: {exc}. Retrying."
-                    )
-                    time.sleep(2**attempt)
-                else:
-                    _report(
-                        f"Translation batch attempt {attempt}/{self.config.retries} "
-                        f"failed: {exc}. No retries left."
-                    )
-
-        raise RuntimeError("OpenRouter translation failed after retries.") from last_error
-
-    def _translate_single(
-        self,
-        text: str,
-        target_language: str,
-        source_language: str | None,
-        translator_notes: bool,
-        book_context: BookContext | None,
-    ) -> str:
-        payload = self._build_payload(
-            [text],
-            target_language,
-            source_language,
-            translator_notes,
-            book_context,
-        )
-        headers = {
-            "Authorization": f"Bearer {self.config.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": self.config.site_url,
-            "X-Title": self.config.app_name,
-        }
-        response = requests.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json=payload,
-            timeout=self.config.timeout_seconds,
-        )
-        response.raise_for_status()
-        content = response.json()["choices"][0]["message"]["content"]
-        translations_by_id = parse_translation_response(content, expected_count=1)
-        if 0 not in translations_by_id:
-            raise ValueError("Model did not return translation id 0 for single-item repair.")
-        return translations_by_id[0]
+        return translations
 
     def _build_payload(
         self,
@@ -147,6 +344,8 @@ class OpenRouterClient:
         source_language: str | None,
         translator_notes: bool,
         book_context: BookContext | None = None,
+        *,
+        model: str | None = None,
     ) -> dict:
         source = source_language or "the source language"
         note_instruction = (
@@ -185,7 +384,7 @@ class OpenRouterClient:
         if book:
             user["book"] = book
         return {
-            "model": self.config.model,
+            "model": model or self.config.model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
@@ -233,6 +432,40 @@ def parse_translation_response(content: str, expected_count: int | None = None) 
     return parsed
 
 
+def parse_partial_translation_response(
+    content: str,
+    expected_count: int | None = None,
+) -> dict[int, str]:
+    """Recover complete translation objects from a truncated JSON response."""
+    marker = '"translations"'
+    marker_index = content.find(marker)
+    if marker_index < 0:
+        return {}
+    array_index = content.find("[", marker_index + len(marker))
+    if array_index < 0:
+        return {}
+
+    decoder = json.JSONDecoder()
+    position = array_index + 1
+    parsed: dict[int, str] = {}
+    while position < len(content):
+        while position < len(content) and content[position] in " \t\r\n,":
+            position += 1
+        if position >= len(content) or content[position] == "]":
+            break
+        try:
+            item, position = decoder.raw_decode(content, position)
+        except json.JSONDecodeError:
+            break
+        parsed_item = _parse_translation_item(item)
+        if parsed_item is None:
+            continue
+        item_id, text = parsed_item
+        if expected_count is None or 0 <= item_id < expected_count:
+            parsed[item_id] = text
+    return parsed
+
+
 def _parse_translation_item(item: Any) -> tuple[int, str] | None:
     if not isinstance(item, dict):
         return None
@@ -254,6 +487,22 @@ def _book_context_payload(book_context: BookContext | None) -> dict[str, Any]:
     if book_context.authors:
         payload["authors"] = list(book_context.authors)
     return payload
+
+
+def _response_error_summary(response: requests.Response) -> str:
+    try:
+        data = response.json()
+    except ValueError:
+        return response.text[:300].strip() or "no error details"
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str):
+                return message[:300]
+        if isinstance(error, str):
+            return error[:300]
+    return str(data)[:300]
 
 
 def _report(message: str) -> None:

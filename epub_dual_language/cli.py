@@ -34,6 +34,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, help="Output EPUB path.")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model name.")
     parser.add_argument(
+        "--fallback-model",
+        help="Optional model to try once a passage fails with the primary model.",
+    )
+    parser.add_argument(
+        "--api-attempts",
+        type=int,
+        default=3,
+        help="Attempts for temporary network, rate-limit, or server failures.",
+    )
+    parser.add_argument(
+        "--api-timeout",
+        type=int,
+        default=120,
+        help="Timeout in seconds for each OpenRouter request.",
+    )
+    parser.add_argument(
         "--chunking",
         choices=("chapters", "tokens"),
         default="tokens",
@@ -82,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.input_epub.exists():
         parser.error(f"Input EPUB does not exist: {args.input_epub}")
+    if args.api_attempts < 1:
+        parser.error("--api-attempts must be at least 1.")
+    if args.api_timeout < 1:
+        parser.error("--api-timeout must be at least 1 second.")
 
     output_path = args.output or args.input_epub.with_name(
         f"{args.input_epub.stem}.{args.target_language.lower()}.dual.epub"
@@ -92,7 +112,15 @@ def main(argv: list[str] | None = None) -> int:
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key:
             parser.error("OPENROUTER_API_KEY is required in .env or the environment.")
-        client = OpenRouterClient(OpenRouterConfig(api_key=api_key, model=args.model))
+        client = OpenRouterClient(
+            OpenRouterConfig(
+                api_key=api_key,
+                model=args.model,
+                fallback_model=args.fallback_model,
+                timeout_seconds=args.api_timeout,
+                retries=args.api_attempts,
+            )
+        )
 
     def translate_batch(texts: list[str], book_context: BookContext) -> list[str]:
         if client is None:
