@@ -5,6 +5,7 @@ from epub_dual_language.epub_processor import (
     _extract_units,
     _html_named_entities_to_unicode,
     _insert_paragraph_translations,
+    _updated_metadata_soup,
 )
 
 
@@ -138,3 +139,23 @@ def test_book_context_from_metadata() -> None:
 
     assert context.title == "Momo"
     assert context.authors == ("Michael Ende",)
+
+
+def test_metadata_updates_title_language_and_identifier() -> None:
+    soup = BeautifulSoup(
+        """
+        <package unique-identifier="book-id">
+          <metadata>
+            <dc:title>Book</dc:title>
+            <dc:language>fr</dc:language>
+            <dc:identifier id="book-id">urn:test</dc:identifier>
+          </metadata>
+        </package>
+        """,
+        "xml",
+    )
+    updated = _updated_metadata_soup(soup, "English")
+    assert updated.find("title").get_text() == "Book (Dual English)"
+    assert updated.find("language").get_text() == "English"
+    identifier = next(tag for tag in updated.find_all() if tag.name in {"identifier", "dc:identifier"})
+    assert identifier.get_text().startswith("urn:uuid:")

@@ -1,15 +1,33 @@
 # EPUB Dual Language
 
-A Python CLI that turns an EPUB into a dual-language EPUB using OpenRouter.
+[![Plugin and package verification](https://github.com/OscarPellicer/epub-dual-language/actions/workflows/plugin.yml/badge.svg)](https://github.com/OscarPellicer/epub-dual-language/actions/workflows/plugin.yml)
 
-The default output keeps paragraph-style reading, with long paragraphs split into five-sentence groups:
+<img src="calibre_plugin/images/icon.png" width="64" height="64" align="left" alt="EPUB Dual Language icon" style="margin-right: 20px;" />
 
-```text
-Original sentence group
-Translated sentence group
-```
+EPUB Dual Language provides two ways to create a separate bilingual EPUB from an
+existing EPUB: a command-line interface (CLI) and a Calibre desktop plugin. Both
+interfaces use the same translation and EPUB-processing core, so the output behavior
+is designed to remain consistent.
 
-This tends to work well for novels and essays because both languages stay close together without interrupting every sentence.
+## Choose an interface
+
+### CLI - overview
+
+Use the `epub-dual-language` command when you want a scriptable or terminal-based
+workflow. It accepts an EPUB path and target language, supports dry runs and detailed
+translation options, and writes a separate output EPUB. The CLI uses your selected
+provider credentials from the shell or a local `.env` file. See the [CLI installation](#installation), [CLI usage](#basic-usage) for installation, configuration, and usage.
+
+### Calibre plugin - overview
+
+Use the Calibre plugin when your books are already in a Calibre library. Select one
+book with an EPUB format, choose `Dual Language` from the toolbar or book context menu,
+and start the translation from the GUI. The plugin runs inside Calibre's bundled
+Python runtime, performs work in the background, and adds the completed bilingual EPUB
+as a separate Calibre book by default. It does not replace the original book, support
+batch translation, or require a separate Python installation for normal use. See the [Calibre plugin guide](#calibre-plugin) for installation, configuration, and usage.
+
+These are two interfaces to one shared core, not two different translation products.
 
 ## Features
 
@@ -256,13 +274,160 @@ Disable them with `--no-translator-notes`.
 
 The prompt explicitly asks the model not to explain ordinary lines or add notes everywhere.
 
-## Development
+## Calibre plugin
 
-Run tests:
+The repository also contains a focused Calibre InterfaceAction plugin. It creates a
+separate dual-language EPUB from one selected Calibre book and uses the same EPUB
+processor and provider client as the CLI. The original book is never modified. Batch
+translation and non-EPUB formats are intentionally out of scope for the first version.
+
+### Plugin installation and updating
+
+![Calibre plugin 1](media/image.png)
+
+![Calibre plugin 2](media/image2.png)
+
+The easiest installation source is the ZIP built by GitHub:
+
+- **Stable version:** download `epub_dual_language_calibre_plugin.zip` from the
+  [latest GitHub release](https://github.com/OscarPellicer/epub-dual-language/releases/latest).
+- **Latest development build:** open the
+  [Plugin and package verification workflow](https://github.com/OscarPellicer/epub-dual-language/actions/workflows/plugin.yml),
+  choose the newest successful run, and download the
+  `epub-dual-language-calibre-plugin-<commit>` artifact from its **Artifacts** section.
+  GitHub may require you to be signed in to download workflow artifacts.
+
+The development artifact contains the plugin ZIP and its SHA-256 checksum. Extract the
+workflow artifact first; the file loaded into Calibre is
+`epub_dual_language_calibre_plugin.zip`, not the outer artifact archive.
+
+In Calibre, choose **Preferences → Plugins → Load plugin from file**, select the plugin
+ZIP, approve the third-party-plugin warning, and restart Calibre if requested. Updating
+uses the same process with a newer ZIP. Plugin settings are stored in Calibre's plugin
+configuration and are not reset by rebuilding or replacing the ZIP.
+
+Every push and pull request automatically runs the Python tests, builds and validates
+the Python package, builds and inspects the plugin ZIP, and uploads the ZIP/checksum as
+a workflow artifact. CI then installs pinned Calibre 8.16.2 in an isolated directory,
+installs the generated ZIP, verifies plugin registration, and creates a dry-run EPUB
+through the installed plugin. No provider credentials or paid API requests are used.
+
+The plugin is not an automatic installer. A future stable release may be submitted to
+the Calibre/MobileRead community plugin index so Calibre can announce updates.
+
+Calibre keeps toolbar placement and book-context-menu placement as separate user
+choices. If the action is visible on the toolbar but not after right-clicking a book,
+open **Preferences → Interface → Toolbars & menus**, select **The context menu for books
+in the calibre library**, move **Dual Language** from Available actions to
+Current actions, and restart Calibre if requested.
+
+### Provider configuration and security
+
+OpenRouter is the default/easiest setup. An OpenRouter key belongs to OpenRouter and is
+used with `https://openrouter.ai/api/v1`. An OpenAI key belongs to OpenAI and is used
+with `https://api.openai.com/v1`. A custom OpenAI-compatible endpoint requires
+credentials from that service. Keys are not interchangeable unless the service
+explicitly says so.
+
+The CLI preserves `OPENROUTER_API_KEY`. The plugin also supports, in precedence order,
+the selected provider's environment variable (`OPENROUTER_API_KEY` or
+`OPENAI_API_KEY`), `EPUB_TRANSLATOR_API_KEY`, and the saved plugin key. The API-key
+field is masked, but a saved key is plain text in Calibre's local plugin configuration;
+use an environment variable if that is unacceptable. Keys and authorization headers
+are excluded from diagnostics.
+
+The settings screen shows the active credential source without displaying its value.
+Changing provider presets does not reuse a saved key belonging to another preset. Custom
+headers cannot replace authorization or transport headers, and provider redirects are
+not followed.
+
+The plugin intentionally does not load the repository's `.env` file. Calibre must be
+started with the relevant provider environment variable already set, or the key can be
+entered in the masked settings field. If a key is ever pasted into chat, source control,
+or a screenshot, revoke it at the provider and create a replacement.
+
+### OpenAI-compatible endpoints
+
+OpenRouter and OpenAI use their documented base URLs. A custom service needs its own
+display name, base URL, model, credentials, and optional non-authorization headers.
+The transport appends `/chat/completions` exactly once and does not require a `/models`
+endpoint. HTTPS certificate verification remains enabled.
+
+### Building and debugging
 
 ```bash
-pytest
+python calibre_plugin/build.py
+calibre-customize -a dist/epub_dual_language_calibre_plugin.zip
+calibre-debug -g
 ```
+
+The ZIP contains the plugin source and the shared core. It does not bundle platform-
+specific wheels or require Conda, pip, `requests`, or an external Python runtime for
+normal Calibre users. Its standard-library HTTPS fallback uses TLS verification and
+rejects redirects. BeautifulSoup and lxml are supplied by the tested Calibre runtime.
+
+The current development release supports one selected EPUB, dry-run/sample mode, and
+separate-edition output. It does not support batch translation, non-EPUB formats, or an
+automatic updater. The packaged core, plugin registration, settings/run widgets, and
+isolated-library insertion callback have been exercised locally with Calibre 8.16.2;
+an end-to-end toolbar click and paid network translation still require a local manual
+GUI test.
+
+### Testing the plugin without an API
+
+In the per-book dialog, enable **Test mode (do not contact the API)**. The plugin creates
+a valid EPUB containing visibly marked dry-run translations while using the same EPUB
+processing, progress, output-validation, and library-insertion paths as a normal run.
+No API key is required and no network request is made. Use **Optional sample limit** to
+keep the test book small.
+
+Developers can exercise the installed plugin without opening its GUI:
+
+```bash
+calibre-debug -r "EPUB Dual Language" -- \
+  input.epub output.test.epub Spanish --limit-units 10
+```
+
+This command is intentionally dry-run only; it cannot make a provider request.
+
+### CLI installation
+
+Install the package with `python -m pip install .` (or `.[dev]` for tests). The existing
+`epub-dual-language` command and its documented options remain supported. Use a `.env`
+file or the shell environment for `OPENROUTER_API_KEY`; the CLI does not silently use a
+key from a different provider.
+
+### Development and tests
+
+Run the complete local suite and build both artifacts:
+
+```bash
+python -m pytest
+python -m epub_dual_language.cli --help
+python -m build
+python calibre_plugin/build.py
+```
+
+For Calibre development, use an isolated configuration and library:
+
+```bash
+python calibre_plugin/build.py
+calibre-customize -a dist/epub_dual_language_calibre_plugin.zip
+calibre-debug -g
+```
+
+Do not use a real library for plugin experiments. The release workflow checks package
+and plugin versions, builds the Calibre ZIP, and attaches the ZIP and checksum to a
+GitHub Release. The verification workflow also retains a downloadable ZIP/checksum for
+each successful run. The project may later be submitted to the Calibre/MobileRead
+community plugin index; there is no custom in-plugin updater.
+
+### Privacy-aware bug reports
+
+Use the issue form's sanitized diagnostics field. Never include API keys, authorization
+headers, prompts, source or translated passages, EPUB files, usernames in paths, or
+complete Calibre library paths. The plugin offers Copy sanitized diagnostics and Report
+bug actions from structured error dialogs.
 
 Run the CLI module directly:
 

@@ -1,0 +1,426 @@
+"""Qt/Calibre adapter for the shared EPUB translation service."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import copy
+import tempfile
+
+from calibre.gui2.actions import InterfaceAction
+from qt.core import (
+    QDialog,
+    QMessageBox,
+    QObject,
+    QProgressDialog,
+    QThread,
+    QUrl,
+    pyqtSignal,
+)
+
+from calibre_plugins.epub_dual_language.config import load_settings, save_settings
+from calibre_plugins.epub_dual_language.controller import (
+    saved_key_for_settings,
+    options_from_settings,
+    provider_from_settings,
+    selected_epub,
+)
+from calibre_plugins.epub_dual_language.dialogs.run import RunDialog
+from calibre_plugins.epub_dual_language.dialogs.settings import PREFS
+try:
+    from epub_dual_language.diagnostics import sanitize_diagnostics
+    from epub_dual_language.models import CancellationToken, TranslationProgress
+    from epub_dual_language.service import TranslationService
+    from epub_dual_language.epub_validation import output_path_for
+    from epub_dual_language.diagnostics import Diagnostic
+except ImportError:  # The build nests the shared core under this plugin namespace.
+    from .core.diagnostics import sanitize_diagnostics
+    from .core.models import CancellationToken, TranslationProgress
+    from .core.service import TranslationService
+    from .core.epub_validation import output_path_for
+    from .core.diagnostics import Diagnostic
+
+
+BUG_URL = "https://github.com/OscarPellicer/epub-dual-language/issues/new?template=bug_report.yml"
+
+
+class TranslationWorker(QObject):
+    progress = pyqtSignal(object)
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(object)
+
+    def __init__(self, input_path, output_path, options, provider, cancellation):
+        super().__init__()
+        self.input_path = input_path
+        self.output_path = output_path
+        self.options = options
+        self.provider = provider
+        self.cancellation = cancellation
+        self._last_progress = TranslationProgress("starting", 0, 0)
+
+    def run(self):
+        try:
+            result = TranslationService().translate(
+                self.input_path,
+                self.output_path,
+                options=self.options,
+                provider=self.provider,
+                progress_callback=self._report_progress,
+                cancellation=self.cancellation,
+            )
+        except Exception as exc:  # A structured UI error is emitted on the main thread.
+            self.failed.emit(
+                Diagnostic(
+                    summary="Translation failed.",
+                    stage=self._last_progress.stage,
+                    last_completed=self._last_progress.completed,
+                    detail=sanitize_diagnostics(str(exc), [self.provider.api_key or ""]),
+                )
+            )
+        else:
+            self.finished.emit(result)
+
+    def _report_progress(self, progress):
+        self._last_progress = progress
+        self.progress.emit(progress)
+
+
+class EpubDualLanguageAction(InterfaceAction):
+    name = "EPUB Dual Language"
+    action_spec = (
+        "Dual Language",
+        "images/icon.png",
+        "Translate one selected EPUB into a separate bilingual EPUB",
+        None,
+    )
+    action_type = "current"
+    action_add_menu = True
+
+    def genesis(self):
+        self._closing = False
+        self._finishing = False
+        self._ensure_default_context_menu()
+        self._load_plugin_icon()
+        self.qaction.triggered.connect(self.show_run_dialog)
+        self.qaction.setToolTip("Create a separate bilingual EPUB")
+        from qt.core import QMenu
+
+        menu = QMenu(self.gui)
+        translate_action = menu.addAction("Translate selected EPUB")
+        translate_action.triggered.connect(self.show_run_dialog)
+        menu.addSeparator()
+        settings_action = menu.addAction("Settings")
+        settings_action.triggered.connect(self.show_settings)
+        self.qaction.setMenu(menu)
+
+    def _ensure_default_context_menu(self):
+        """Place this book action in Calibre's context menu once on install.
+
+        Calibre stores toolbar and context-menu placement independently.  Add
+        the action only on first initialization so a user who later removes it
+        is not continuously overridden.
+        """
+        try:
+            from calibre.gui2 import gprefs
+
+            marker = "epub_dual_language_context_menu_initialized"
+            if gprefs.get(marker, False):
+                return
+            current = list(gprefs.get("action-layout-context-menu", ()))
+            if self.name not in current:
+                current.append(self.name)
+                gprefs["action-layout-context-menu"] = tuple(current)
+            gprefs[marker] = True
+        except Exception:
+            # Menu placement must never prevent the action from loading.
+            return
+
+    def _load_plugin_icon(self):
+        """Load the user-plugin resource explicitly for toolbar/menu copies."""
+        try:
+            from qt.core import QIcon, QPixmap
+
+            data = self.load_resources(["images/icon.png"]).get("images/icon.png")
+            if not data:
+                return
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(data):
+                return
+            icon = QIcon(pixmap)
+            self.qaction.setIcon(icon)
+            if hasattr(self, "menuless_qaction"):
+                self.menuless_qaction.setIcon(icon)
+        except Exception:
+            # An icon failure must not disable translation.
+            return
+
+    def apply_settings(self):
+        return None
+
+    def show_run_dialog(self):
+        if getattr(self, "_translation_active", False):
+            QMessageBox.information(self.gui, "Translation in progress", "Finish or cancel the active translation first.")
+            return
+        source, error = selected_epub(self._selected_epub_paths())
+        if error:
+            QMessageBox.warning(self.gui, "EPUB Dual Language", error)
+            return
+        settings = load_settings(PREFS)
+        dialog = RunDialog(settings, self.gui)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        run_settings = dialog.values(settings)
+        if dialog.save_defaults.isChecked():
+            save_settings(PREFS, run_settings)
+        self._start_translation(
+            source,
+            run_settings,
+            dialog.limit_units(),
+            dialog.is_dry_run(),
+        )
+
+    def show_settings(self):
+        self.interface_action_base_plugin.do_user_config(parent=self.gui)
+
+    def _selected_epub_paths(self):
+        ids = list(self.gui.library_view.get_selected_ids())
+        if len(ids) != 1:
+            return [str(book_id) for book_id in ids]
+        # library_view returns Calibre book ids.  The legacy facade's formats()
+        # method expects a row index; use the modern cache, whose API is id-based.
+        db = getattr(self.gui.current_db, "new_api", self.gui.current_db)
+        book_id = ids[0]
+        formats = {str(fmt).upper() for fmt in (db.formats(book_id) or [])}
+        if "EPUB" not in formats:
+            return [Path("selected-book-without-epub.missing")]
+        path = db.format(book_id, "EPUB", as_path=True)
+        return [path] if path else []
+
+    def _start_translation(self, source, settings, limit_units, dry_run=False):
+        if getattr(self, "_translation_active", False):
+            return
+        self._closing = False
+        self._translation_active = True
+        self._last_run = (source, settings, limit_units, dry_run)
+        self._output_mode = settings.output_mode
+        self._target_language = settings.target_language
+        key_provider = provider_from_settings(settings, None)
+        try:
+            from epub_dual_language.models import resolve_api_key
+        except ImportError:
+            from .core.models import resolve_api_key
+
+        api_key, _credential_source = resolve_api_key(
+            key_provider,
+            saved_key=saved_key_for_settings(settings),
+        )
+        provider = provider_from_settings(settings, api_key)
+        options = options_from_settings(
+            settings,
+            dry_run=dry_run,
+            limit_units=limit_units,
+        )
+        output_dir = Path(settings.output_directory) if settings.output_directory else source.parent
+        output = output_path_for(
+            output_dir / source.name,
+            settings.target_language,
+            naming=settings.output_naming,
+        )
+        if settings.output_mode == "library":
+            output = Path(tempfile.gettempdir()) / output.name
+        self._output_path = output
+
+        self._cancellation = CancellationToken()
+        self._finishing = False
+        self._progress_dialog = QProgressDialog("Preparing EPUB translation...", "Cancel", 0, 0, self.gui)
+        self._progress_dialog.setWindowTitle("EPUB Dual Language")
+        self._progress_dialog.setAutoClose(False)
+        self._progress_dialog.canceled.connect(self._cancel_requested)
+        self._progress_dialog.show()
+        self._thread = QThread(self.gui)
+        self._worker = TranslationWorker(source, output, options, provider, self._cancellation)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._update_progress)
+        self._worker.finished.connect(self._translation_finished)
+        self._worker.failed.connect(self._translation_failed)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._thread.start()
+
+    def _update_progress(self, progress: TranslationProgress):
+        if getattr(self, "_closing", False):
+            return
+        if progress.total:
+            self._progress_dialog.setRange(0, progress.total)
+            self._progress_dialog.setValue(progress.completed)
+        if progress.message:
+            self._progress_dialog.setLabelText(progress.message)
+
+    def _cancel_requested(self):
+        if getattr(self, "_finishing", False):
+            return
+        self._cancellation.cancel()
+        self._progress_dialog.setCancelButton(None)
+        self._progress_dialog.setLabelText(
+            "Cancelling... an active HTTP request may wait until its timeout."
+        )
+
+    def _close_progress_dialog(self):
+        self._finishing = True
+        dialog = getattr(self, "_progress_dialog", None)
+        if dialog is None:
+            return
+        try:
+            dialog.canceled.disconnect(self._cancel_requested)
+        except (TypeError, RuntimeError):
+            pass
+        dialog.close()
+
+    def _translation_finished(self, result):
+        self._close_progress_dialog()
+        self._translation_active = False
+        if getattr(self, "_closing", False):
+            self._remove_temporary_output()
+            return
+        if self._cancellation.is_cancelled:
+            self._remove_temporary_output()
+            QMessageBox.information(self.gui, "Translation cancelled", "No library changes were made.")
+            return
+        if self._last_output_should_enter_library(result.output_path):
+            try:
+                # Calibre exposes a legacy facade as ``current_db``.  The
+                # tuple-based add_books API is provided by its modern cache;
+                # use that boundary so the plugin works across current
+                # Calibre releases without mixing incompatible signatures.
+                db = getattr(self.gui.current_db, "new_api", self.gui.current_db)
+                mi = db.get_metadata(self.gui.library_view.get_selected_ids()[0])
+                # Calibre Metadata has its own deepcopy implementation;
+                # ``copy.copy`` does not preserve its internal state.
+                deepcopy = getattr(mi, "deepcopy", None)
+                translated_mi = deepcopy() if callable(deepcopy) else copy.copy(mi)
+                if getattr(translated_mi, "title", None):
+                    suffix = f" (Dual {self._target_language})"
+                    if suffix not in translated_mi.title:
+                        translated_mi.title = f"{translated_mi.title}{suffix}"
+                try:
+                    from calibre.utils.localization import langnames_to_langcodes
+
+                    translated_mi.languages = langnames_to_langcodes([self._target_language]).values()
+                    translated_mi.languages = list(translated_mi.languages)
+                except (ImportError, TypeError, ValueError):
+                    translated_mi.languages = [self._target_language]
+                ids, _duplicates = db.add_books(
+                    [(translated_mi, {"EPUB": str(result.output_path)})],
+                    add_duplicates=True,
+                    preserve_uuid=False,
+                )
+                if not ids:
+                    raise RuntimeError("Calibre did not create a new book record.")
+                self._refresh_library_view_after_add(len(ids))
+            except Exception as exc:
+                self._remove_temporary_output()
+                self._show_error("The EPUB was created, but Calibre could not add it as a new book.", "library", str(exc))
+                return
+            self._remove_temporary_output()
+            title = getattr(translated_mi, "title", None) or "the translated EPUB"
+            QMessageBox.information(
+                self.gui,
+                "Translation complete",
+                f'Added "{title}" to the Calibre library as a separate book.',
+            )
+            return
+        QMessageBox.information(self.gui, "Translation complete", f"Wrote {result.output_path}")
+
+    def _refresh_library_view_after_add(self, count):
+        """Refresh Calibre's model after a main-thread database insertion.
+
+        ``Cache.add_books`` updates the database, but the table model needs an
+        explicit refresh before the new record becomes visible.  This method
+        is deliberately best-effort: a refresh failure must not turn a
+        successful database commit into a misleading insertion failure.
+        """
+        try:
+            model = self.gui.library_view.model()
+            models = [model]
+            source_model = getattr(model, "sourceModel", None)
+            if callable(source_model):
+                source = source_model()
+                if source is not None:
+                    models.append(source)
+            for candidate in models:
+                refresh = getattr(candidate, "refresh", None)
+                if callable(refresh):
+                    refresh()
+                    return
+                books_added = getattr(candidate, "books_added", None)
+                if callable(books_added):
+                    books_added(count)
+                    return
+        except Exception:
+            return
+
+    def _last_output_should_enter_library(self, output_path):
+        return self._output_mode == "library"
+
+    def _translation_failed(self, detail):
+        self._close_progress_dialog()
+        self._translation_active = False
+        self._remove_temporary_output()
+        if getattr(self, "_closing", False):
+            return
+        if self._cancellation.is_cancelled:
+            QMessageBox.information(self.gui, "Translation cancelled", "No library changes were made.")
+            return
+        self._show_error(detail.summary, detail.stage, detail.sanitized_text())
+
+    def _remove_temporary_output(self):
+        if getattr(self, "_output_mode", None) != "library":
+            return
+        path = getattr(self, "_output_path", None)
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _show_error(self, summary, stage, detail):
+        box = QMessageBox(self.gui)
+        box.setWindowTitle("EPUB Dual Language error")
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setText(summary)
+        box.setDetailedText(f"Stage: {stage}\n{sanitize_diagnostics(detail)}")
+        log_path = Path(tempfile.gettempdir()) / "epub-dual-language-diagnostics.txt"
+        log_path.write_text(
+            sanitize_diagnostics(f"Stage: {stage}\n{detail}"),
+            encoding="utf-8",
+        )
+        open_button = box.addButton("Open log", QMessageBox.ButtonRole.ActionRole)
+        copy_button = box.addButton("Copy sanitized diagnostics", QMessageBox.ButtonRole.ActionRole)
+        bug_button = box.addButton("Report bug", QMessageBox.ButtonRole.ActionRole)
+        retry_button = None
+        if stage in {"translation", "prepared", "translating"} and getattr(self, "_last_run", None) is not None and not self._cancellation.is_cancelled:
+            retry_button = box.addButton("Retry", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is open_button:
+            from qt.core import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path)))
+        elif clicked is copy_button:
+            from qt.core import QApplication
+
+            QApplication.clipboard().setText(sanitize_diagnostics(detail))
+        elif box.clickedButton() is bug_button:
+            from qt.core import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl(BUG_URL))
+        elif retry_button is not None and clicked is retry_button:
+            self._start_translation(*self._last_run)
+
+    def shutting_down(self):
+        self._closing = True
+        if getattr(self, "_cancellation", None) is not None:
+            self._cancellation.cancel()

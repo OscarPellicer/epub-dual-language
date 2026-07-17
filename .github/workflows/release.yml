@@ -48,10 +48,7 @@ jobs:
         id: version
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
-          import tomllib
-          from pathlib import Path
-          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          version = data["project"]["version"]
+          from epub_dual_language.version import __version__ as version
           tag = f"v{version}"
           print(f"version={version}")
           print(f"tag={tag}")
@@ -95,7 +92,30 @@ jobs:
         if: steps.release.outputs.publish == 'true'
         run: |
           python -m pip install --upgrade pip build
+          python -m pip install .
+          python - <<'PY'
+          from importlib.metadata import version
+          from epub_dual_language.version import __version__
+          assert version('epub-dual-language') == __version__
+          PY
           python -m build
+          python calibre_plugin/build.py
+          python - <<'PY'
+          import hashlib
+          import zipfile
+          from pathlib import Path
+          from epub_dual_language.version import __version__
+          plugin = Path('dist/epub_dual_language_calibre_plugin.zip')
+          with zipfile.ZipFile(plugin) as archive:
+              assert archive.read('VERSION').decode().strip() == __version__
+          digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
+          Path(str(plugin) + '.sha256').write_text(f'{digest}  {plugin.name}\n', encoding='utf-8')
+          PY
+      - name: Upload Calibre plugin asset and checksum
+        if: steps.release.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ steps.version.outputs.tag }}" dist/epub_dual_language_calibre_plugin.zip dist/epub_dual_language_calibre_plugin.zip.sha256
       - name: Publish package to PyPI
         if: steps.release.outputs.publish == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1

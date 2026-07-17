@@ -1,0 +1,92 @@
+"""Testable Calibre-facing decisions, kept independent from Qt widgets."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Iterable
+
+try:
+    from epub_dual_language.models import ProviderConfig, TranslationOptions
+    from epub_dual_language.models import resolve_api_key
+except ImportError:  # See calibre_plugin/build.py.
+    from .core.models import ProviderConfig, TranslationOptions
+    from .core.models import resolve_api_key
+
+
+PROVIDER_PRESET_DEFAULTS = {
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1"),
+    "openai": ("OpenAI", "https://api.openai.com/v1"),
+}
+
+
+def provider_preset_defaults(preset: str) -> tuple[str, str] | None:
+    """Return the display name and endpoint for a built-in provider preset."""
+    return PROVIDER_PRESET_DEFAULTS.get(preset)
+
+
+def selected_epub(paths: Iterable[str | Path]) -> tuple[Path | None, str | None]:
+    items = [Path(path) for path in paths]
+    if not items:
+        return None, "Select one Calibre book first."
+    if len(items) > 1:
+        return None, "Please select exactly one book; batch translation is not available yet."
+    epub_path = items[0]
+    if epub_path.suffix.lower() != ".epub":
+        return None, "The selected book does not have an EPUB format."
+    return epub_path, None
+
+
+def provider_from_settings(settings, api_key: str | None) -> ProviderConfig:
+    headers = {}
+    for line in settings.extra_headers.splitlines():
+        if ":" in line:
+            name, value = line.split(":", 1)
+            if name.strip() and value.strip():
+                headers[name.strip()] = value.strip()
+    common = dict(
+        api_key=api_key,
+        model=settings.model,
+        fallback_model=settings.fallback_model or None,
+        extra_headers=headers,
+        timeout_seconds=settings.timeout_seconds,
+        retries=settings.retries,
+    )
+    if settings.provider_preset == "openai":
+        return ProviderConfig.openai(**common)
+    if settings.provider_preset == "custom":
+        return ProviderConfig.custom(
+            display_name=settings.provider_name,
+            base_url=settings.base_url,
+            **common,
+        )
+    return ProviderConfig.openrouter(**common)
+
+
+def saved_key_for_settings(settings) -> str | None:
+    saved_keys = getattr(settings, "saved_keys", {}) or {}
+    if settings.provider_preset in saved_keys:
+        return saved_keys[settings.provider_preset] or None
+    if settings.api_key_provider == settings.provider_preset:
+        return settings.api_key or None
+    return None
+
+
+def credential_source_for_settings(settings) -> str:
+    provider = provider_from_settings(settings, None)
+    _key, source = resolve_api_key(provider, saved_key=saved_key_for_settings(settings))
+    return source
+
+
+def options_from_settings(settings, *, dry_run: bool = False, limit_units: int | None = None):
+    return TranslationOptions(
+        source_language=settings.source_language or None,
+        target_language=settings.target_language,
+        layout=settings.layout,
+        sentences_per_unit=settings.sentences_per_unit,
+        translation_style=settings.translation_style,
+        translator_notes=settings.translator_notes,
+        chunking_strategy=settings.chunking_strategy,
+        max_tokens=settings.max_tokens,
+        limit_units=limit_units,
+        dry_run=dry_run,
+    )

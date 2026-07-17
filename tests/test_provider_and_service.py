@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+from pathlib import Path
+import zipfile
+
+import pytest
+
+from calibre_plugin.config import PluginSettings, deserialize_settings, serialize_settings
+from calibre_plugin.controller import options_from_settings, provider_from_settings, selected_epub
+from epub_dual_language.diagnostics import sanitize_diagnostics
+from epub_dual_language.epub_validation import output_path_for, validate_epub
+from epub_dual_language.models import (
+    CancellationToken,
+    ProviderConfig,
+    TranslationCancelled,
+    TranslationOptions,
+    normalize_base_url,
+    resolve_api_key,
+)
+from epub_dual_language.service import TranslationService
+from epub_dual_language.openrouter import client_for_provider
+
+
+def make_fixture(path: Path) -> None:
+    container = """<?xml version='1.0'?><container><rootfiles><rootfile full-path='OEBPS/content.opf'/></rootfiles></container>"""
+    opf = """<?xml version='1.0'?><package unique-identifier='book-id'><metadata><dc:title xmlns:dc='x'>Tiny</dc:title><dc:identifier xmlns:dc='x' id='book-id'>urn:test</dc:identifier></metadata><manifest><item id='chapter' href='chapter.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='chapter'/></spine></package>"""
+    chapter = "<html><head><title>Tiny</title></head><body><h1>Title</h1><p>One short paragraph.</p></body></html>"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        archive.writestr("META-INF/container.xml", container)
+        archive.writestr("OEBPS/content.opf", opf)
+        archive.writestr("OEBPS/chapter.xhtml", chapter)
+
+
+def test_provider_url_normalization_and_presets() -> None:
+    assert normalize_base_url("https://example.test/v1/") == "https://example.test/v1"
+    assert normalize_base_url("https://example.test/v1/chat/completions") == "https://example.test/v1"
+    assert ProviderConfig.openrouter(api_key="x", model="m").base_url == "https://openrouter.ai/api/v1"
+    assert ProviderConfig.openai(api_key="x", model="m").base_url == "https://api.openai.com/v1"
+    custom = ProviderConfig.custom(
+        display_name="Local",
+        base_url="http://localhost:8080/v1/chat/completions/",
+        api_key="x",
+        model="local-model",
+        extra_headers={"X-Test": "yes"},
+    )
+    assert custom.base_url == "http://localhost:8080/v1"
+    assert custom.extra_headers["X-Test"] == "yes"
+    assert normalize_base_url("https://example.test/v1/chat/completions/chat/completions") == "https://example.test/v1"
+    with pytest.raises(ValueError):
+        normalize_base_url("ftp://example.test/v1")
+    with pytest.raises(ValueError):
+        normalize_base_url("https://example.test/v1?redirect=elsewhere")
+    with pytest.raises(ValueError, match="authorization"):
+        ProviderConfig.custom(
+            display_name="Unsafe",
+            base_url="https://example.test/v1",
+            api_key="key",
+            model="model",
+            extra_headers={"Authorization": "Bearer other-key"},
+        )
+
+
+def test_provider_specific_environment_precedes_generic_and_saved(monkeypatch) -> None:
+    provider = ProviderConfig.openrouter(api_key=None, model="m")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "router")
+    monkeypatch.setenv("EPUB_TRANSLATOR_API_KEY", "generic")
+    key, source = resolve_api_key(provider, saved_key="saved")
+    assert (key, source) == ("router", "environment:OPENROUTER_API_KEY")
+
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    key, source = resolve_api_key(provider, saved_key="saved")
+    assert (key, source) == ("generic", "environment:EPUB_TRANSLATOR_API_KEY")
+
+
+def test_openai_compatible_client_appends_chat_endpoint_once() -> None:
+    calls = []
+
+    class Response:
+        status_code = 200
+        ok = True
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"translations":[{"id":0,"text":"Hola"}]}'}}]}
+
+    def post(url, **kwargs):
+        calls.append((url, kwargs))
+        return Response()
+
+    provider = ProviderConfig.custom(
+        display_name="Local",
+        base_url="http://localhost:1234/v1/chat/completions",
+        api_key="provider-key",
+        model="local-model",
+        extra_headers={"X-Provider": "yes"},
+    )
+    result = client_for_provider(provider, http_post=post).translate_batch(["Hello"], "Spanish")
+    assert result == ["Hola"]
+    client_for_provider(provider, http_post=post).test_connection()
+    assert calls[0][0] == "http://localhost:1234/v1/chat/completions"
+    assert calls[0][1]["headers"]["X-Provider"] == "yes"
+    assert calls[0][1]["allow_redirects"] is False
+
+
+def test_provider_errors_do_not_echo_private_response_text() -> None:
+    class Response:
+        status_code = 500
+        ok = False
+        text = "private book passage that must not enter diagnostics"
+
+        def json(self):
+            return {"error": {"message": self.text}}
+
+    provider = ProviderConfig.openai(api_key="provider-key", model="test-model")
+    client = client_for_provider(provider, http_post=lambda *args, **kwargs: Response())
+    with pytest.raises(Exception) as caught:
+        client.test_connection()
+    assert "private book passage" not in str(caught.value)
+
+
+def test_diagnostics_redact_credentials_and_user_paths() -> None:
+    text = "Authorization: Bearer secret-token api_key=super-secret C:\\Users\\Oscar\\book.epub"
+    clean = sanitize_diagnostics(text, ["super-secret", "secret-token"])
+    assert "secret-token" not in clean
+    assert "super-secret" not in clean
+    assert "C:\\Users" not in clean
+    assert "<path>" in clean
+
+
+def test_translation_options_validation() -> None:
+    with pytest.raises(ValueError):
+        TranslationOptions(source_language=None, target_language="", max_tokens=1)
+    with pytest.raises(ValueError):
+        TranslationOptions(source_language=None, target_language="English", layout="bad")
+    with pytest.raises(ValueError):
+        TranslationOptions(source_language=None, target_language="../English")
+    assert TranslationOptions(source_language="", target_language="English").source_language is None
+
+
+def test_service_dry_run_returns_result_and_validates_epub(tmp_path) -> None:
+    source = tmp_path / "book.epub"
+    output = tmp_path / "book.en.dual.epub"
+    make_fixture(source)
+    result = TranslationService().translate(
+        source,
+        output,
+        options=TranslationOptions(source_language=None, target_language="English", dry_run=True),
+    )
+    assert result.output_path == str(output.resolve())
+    assert result.translated_units == 2
+    assert output != source
+    validate_epub(output)
+    with zipfile.ZipFile(output) as archive:
+        assert "DRY RUN" in archive.read("OEBPS/chapter.xhtml").decode()
+
+
+def test_processor_cancellation_is_cooperative(tmp_path) -> None:
+    source = tmp_path / "book.epub"
+    make_fixture(source)
+    token = CancellationToken()
+
+    def cancel_after_prepared(progress):
+        if progress.stage == "prepared":
+            token.cancel()
+
+    with pytest.raises(TranslationCancelled):
+        TranslationService().translate(
+            source,
+            tmp_path / "out.epub",
+            options=TranslationOptions(source_language=None, target_language="English", dry_run=True),
+            cancellation=token,
+            progress_callback=cancel_after_prepared,
+        )
+    assert not (tmp_path / "out.epub").exists()
+
+
+def test_plugin_configuration_is_serializable_without_qt() -> None:
+    settings = PluginSettings(api_key="saved-key", provider_preset="custom", provider_name="Local", base_url="http://localhost/v1")
+    restored = deserialize_settings(serialize_settings(settings))
+    assert restored == settings
+    assert options_from_settings(settings, dry_run=True).dry_run
+    assert provider_from_settings(settings, "run-key").display_name == "Local"
+
+
+def test_saved_credentials_are_scoped_to_provider() -> None:
+    from calibre_plugin.config import settings_from_dict
+    from calibre_plugin.controller import saved_key_for_settings
+
+    settings = settings_from_dict(
+        {
+            "provider_preset": "openai",
+            "api_key_provider": "openrouter",
+            "api_key": "router-key",
+        }
+    )
+    assert saved_key_for_settings(settings) is None
+    assert settings.saved_keys == {"openrouter": "router-key"}
+
+
+def test_controller_selection_messages() -> None:
+    assert selected_epub([])[1] == "Select one Calibre book first."
+    assert "exactly one" in selected_epub(["a.epub", "b.epub"])[1]
+    assert "EPUB" in selected_epub(["book.pdf"])[1]
+
+
+def test_output_naming_modes() -> None:
+    source = Path("book.epub")
+    assert output_path_for(source, "Spanish") == Path("book.spanish.dual.epub")
+    assert output_path_for(source, "Spanish", naming="title") == Path("book (Dual Spanish).epub")
+
+
+def test_epub_validation_requires_first_uncompressed_mimetype(tmp_path) -> None:
+    compressed = tmp_path / "compressed.epub"
+    with zipfile.ZipFile(compressed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+    with pytest.raises(ValueError, match="uncompressed"):
+        validate_epub(compressed)
+
+    misplaced = tmp_path / "misplaced.epub"
+    with zipfile.ZipFile(misplaced, "w") as archive:
+        archive.writestr("META-INF/container.xml", "x")
+        archive.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+    with pytest.raises(ValueError, match="first"):
+        validate_epub(misplaced)

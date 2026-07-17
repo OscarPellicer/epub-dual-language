@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a reproducible CLI or Calibre plugin problem.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Interface
+      options: [CLI, Calibre plugin]
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: Plugin/package version}
+  - type: input
+    id: calibre_version
+    attributes: {label: Calibre version, description: Required for plugin reports.}
+  - type: input
+    id: os
+    attributes: {label: Operating system}
+  - type: input
+    id: provider
+    attributes: {label: Provider name}
+  - type: input
+    id: model
+    attributes: {label: Model name}
+  - type: textarea
+    id: reproduction
+    attributes: {label: Reproduction steps}
+    validations: {required: true}
+  - type: dropdown
+    id: dry_run
+    attributes:
+      label: Does dry-run/sample mode reproduce it?
+      options: ["Yes", "No", "Not applicable", "Not tested"]
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized diagnostics
+      description: Do not include API keys, authorization headers, book text, or library paths.

@@ -1,0 +1,130 @@
+name: Plugin and package verification
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: python -m pip install --upgrade pip build
+      - run: python -m pip install -e ".[dev]"
+      - name: Unit tests and CLI help
+        run: |
+          python -m pytest
+          python -m epub_dual_language.cli --help
+      - name: Build Python package
+        run: |
+          python -m build
+          python -m pip install --upgrade twine
+          python -m twine check dist/*
+      - name: Build and inspect Calibre plugin ZIP
+        run: |
+          python calibre_plugin/build.py
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+          p = Path('dist/epub_dual_language_calibre_plugin.zip')
+          with zipfile.ZipFile(p) as z:
+              names = set(z.namelist())
+              assert '__init__.py' in names
+              assert 'plugin-import-name-epub_dual_language.txt' in names
+              assert 'ui.py' in names
+              assert 'core/service.py' in names
+              plugin_version = z.read('VERSION').decode().strip()
+          from epub_dual_language.version import __version__
+          from importlib.metadata import version as installed_version
+          assert plugin_version == __version__ == installed_version('epub-dual-language')
+          print(p, p.stat().st_size)
+          PY
+      - name: Create checksum
+        run: |
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          plugin = Path('dist/epub_dual_language_calibre_plugin.zip')
+          digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
+          Path(str(plugin) + '.sha256').write_text(
+              f'{digest}  {plugin.name}\n', encoding='utf-8'
+          )
+          PY
+      - name: Upload plugin ZIP for Calibre smoke test
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibre-plugin-build-${{ github.sha }}
+          path: |
+            dist/epub_dual_language_calibre_plugin.zip
+            dist/epub_dual_language_calibre_plugin.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  calibre-smoke:
+    needs: verify
+    runs-on: ubuntu-latest
+    env:
+      CALIBRE_VERSION: 8.16.2
+      CALIBRE_CONFIG_DIRECTORY: ${{ github.workspace }}/build/calibre-config
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: Download plugin artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: calibre-plugin-build-${{ github.sha }}
+          path: dist
+      - name: Install pinned Calibre in isolation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libopengl0 libxcb-cursor0 libxcb-xinerama0 xdg-utils xz-utils
+          wget -nv -O build-calibre-installer.sh https://download.calibre-ebook.com/linux-installer.sh
+          sh build-calibre-installer.sh \
+            install_dir="$RUNNER_TEMP/calibre-bin" \
+            isolated=y \
+            version="$CALIBRE_VERSION"
+          echo "$RUNNER_TEMP/calibre-bin" >> "$GITHUB_PATH"
+      - name: Install and list packaged plugin
+        run: |
+          mkdir -p "$CALIBRE_CONFIG_DIRECTORY"
+          calibre-customize -a dist/epub_dual_language_calibre_plugin.zip
+          calibre-customize -l | tee build/calibre-plugins.txt
+          grep -F "EPUB Dual Language" build/calibre-plugins.txt
+      - name: Run installed-plugin dry-run smoke test
+        run: |
+          python .github/scripts/create_test_epub.py
+          calibre-debug -r "EPUB Dual Language" -- \
+            build/ci-input.epub build/ci-output.epub Spanish --limit-units 2
+          test -s build/ci-output.epub
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          output = Path('build/ci-output.epub')
+          with ZipFile(output) as archive:
+              assert archive.testzip() is None
+              assert archive.namelist()[0] == 'mimetype'
+              assert b'DRY RUN' in archive.read('EPUB/chapter.xhtml')
+          print(f'Validated {output} ({output.stat().st_size} bytes)')
+          PY
+
+  publish-artifact:
+    needs: calibre-smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified plugin
+        uses: actions/download-artifact@v4
+        with:
+          name: calibre-plugin-build-${{ github.sha }}
+          path: dist
+      - name: Publish verified plugin ZIP from this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: epub-dual-language-calibre-plugin-${{ github.sha }}
+          path: |
+            dist/epub_dual_language_calibre_plugin.zip
+            dist/epub_dual_language_calibre_plugin.zip.sha256
+          if-no-files-found: error

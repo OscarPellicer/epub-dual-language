@@ -6,7 +6,19 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-import requests
+try:
+    import requests
+except ImportError:  # Calibre does not ship requests in all supported releases.
+    requests = None  # type: ignore[assignment]
+
+from .models import ProviderConfig, normalize_base_url
+from .diagnostics import sanitize_diagnostics
+from .http_transport import (
+    TransportConnectionError,
+    TransportRequestError,
+    TransportTimeoutError,
+    post as stdlib_post,
+)
 
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -57,8 +69,21 @@ class OpenRouterConfig:
 
 
 class OpenRouterClient:
-    def __init__(self, config: OpenRouterConfig) -> None:
+    def __init__(self, config: OpenRouterConfig | ProviderConfig, http_post: Any = None) -> None:
+        if isinstance(config, OpenRouterConfig):
+            config = ProviderConfig.openrouter(
+                api_key=config.api_key,
+                model=config.model,
+                fallback_model=config.fallback_model,
+                timeout_seconds=config.timeout_seconds,
+                retries=config.retries,
+                extra_headers={
+                    "HTTP-Referer": config.site_url,
+                    "X-Title": config.app_name,
+                },
+            )
         self.config = config
+        self._http_post = http_post
 
     def translate_batch(
         self,
@@ -272,33 +297,23 @@ class OpenRouterClient:
             book_context,
             model=model,
         )
-        headers = {
-            "Authorization": f"Bearer {self.config.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": self.config.site_url,
-            "X-Title": self.config.app_name,
-        }
-
-        try:
-            response = requests.post(
-                OPENROUTER_URL,
-                headers=headers,
-                json=payload,
-                timeout=self.config.timeout_seconds,
-            )
-        except (requests.ConnectionError, requests.Timeout) as exc:
-            raise TransientOpenRouterError(str(exc)) from exc
-        except requests.RequestException as exc:
-            raise FatalOpenRouterError(f"OpenRouter request failed: {exc}") from exc
-
+        response = self._post_json(payload)
         if response.status_code in TRANSIENT_HTTP_STATUSES:
+            summary = sanitize_diagnostics(
+                _response_error_summary(response), [self.config.api_key]
+            )
             raise TransientOpenRouterError(
-                f"HTTP {response.status_code}: {_response_error_summary(response)}"
+                f"{self.config.display_name} HTTP {response.status_code}: "
+                f"{summary}"
             )
         if not response.ok:
+            summary = sanitize_diagnostics(
+                _response_error_summary(response), [self.config.api_key]
+            )
             raise FatalOpenRouterError(
-                f"OpenRouter rejected the request with HTTP {response.status_code}: "
-                f"{_response_error_summary(response)}"
+                f"{self.config.display_name} rejected the request with HTTP "
+                f"{response.status_code}: "
+                f"{summary}"
             )
 
         try:
@@ -306,7 +321,7 @@ class OpenRouterClient:
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise FatalOpenRouterError(
-                "OpenRouter returned an unexpected API response structure."
+                f"{self.config.display_name} returned an unexpected API response structure."
             ) from exc
 
         finish_reason = choice.get("finish_reason", "unknown")
@@ -336,6 +351,64 @@ class OpenRouterClient:
                     partial_translations=translations,
                 )
         return translations
+
+    def test_connection(self) -> None:
+        """Perform a minimal chat-completions validation without model listing."""
+        response = self._post_json(
+            {
+                "model": self.config.model,
+                "messages": [{"role": "user", "content": "Respond with OK."}],
+                "max_tokens": 1,
+                "temperature": 0,
+            }
+        )
+        if response.status_code in TRANSIENT_HTTP_STATUSES:
+            raise TransientOpenRouterError(
+                f"{self.config.display_name} HTTP {response.status_code}: "
+                f"{sanitize_diagnostics(_response_error_summary(response), [self.config.api_key])}"
+            )
+        if not response.ok:
+            raise FatalOpenRouterError(
+                f"{self.config.display_name} rejected the connection test with HTTP "
+                f"{response.status_code}: "
+                f"{sanitize_diagnostics(_response_error_summary(response), [self.config.api_key])}"
+            )
+
+    def _post_json(self, payload: dict) -> Any:
+        if not self.config.api_key:
+            raise FatalOpenRouterError(
+                f"{self.config.display_name} API credentials are not configured."
+            )
+        headers = {
+            "Authorization": f"Bearer {self.config.api_key}",
+            "Content-Type": "application/json",
+        }
+        headers.update(self.config.extra_headers)
+        endpoint = normalize_base_url(self.config.base_url) + "/chat/completions"
+        post = self._http_post or (requests.post if requests is not None else stdlib_post)
+
+        try:
+            response = post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=self.config.timeout_seconds,
+                allow_redirects=False,
+            )
+        except TransportTimeoutError as exc:
+            raise TransientOpenRouterError(f"{self.config.display_name}: {exc}") from exc
+        except TransportConnectionError as exc:
+            raise TransientOpenRouterError(f"{self.config.display_name}: {exc}") from exc
+        except TransportRequestError as exc:
+            raise FatalOpenRouterError(f"{self.config.display_name} request failed: {exc}") from exc
+        except ((requests.ConnectionError, requests.Timeout) if requests is not None else ()) as exc:
+            raise TransientOpenRouterError(f"{self.config.display_name}: {exc}") from exc
+        except (requests.RequestException if requests is not None else ()) as exc:
+            raise FatalOpenRouterError(
+                f"{self.config.display_name} request failed: {exc}"
+            ) from exc
+
+        return response
 
     def _build_payload(
         self,
@@ -490,20 +563,42 @@ def _book_context_payload(book_context: BookContext | None) -> dict[str, Any]:
 
 
 def _response_error_summary(response: requests.Response) -> str:
+    """Return only provider metadata, never an echoed response body.
+
+    Some gateways include request fragments in error messages.  Those fragments
+    can contain private book text, so diagnostics deliberately retain only a
+    coarse provider error code and HTTP status is supplied by the caller.
+    """
     try:
         data = response.json()
     except ValueError:
-        return response.text[:300].strip() or "no error details"
+        return "provider returned an unstructured error"
     if isinstance(data, dict):
         error = data.get("error")
         if isinstance(error, dict):
-            message = error.get("message")
-            if isinstance(message, str):
-                return message[:300]
-        if isinstance(error, str):
-            return error[:300]
-    return str(data)[:300]
+            code = error.get("code")
+            if isinstance(code, (str, int)):
+                return f"provider error code {code}"
+        if isinstance(error, str) and len(error) <= 32 and " " not in error:
+            return f"provider error {error}"
+    return "provider returned an error response"
 
 
 def _report(message: str) -> None:
     print(f"[epub-dual-language] {message}", file=sys.stderr)
+
+
+class OpenAICompatibleClient(OpenRouterClient):
+    """OpenAI-compatible chat-completions client.
+
+    The inherited implementation retains the project's response recovery and retry
+    behavior.  Provider identity, URL, and optional headers come from ProviderConfig.
+    """
+
+
+def client_for_provider(
+    provider: ProviderConfig,
+    *,
+    http_post: Any = None,
+) -> OpenAICompatibleClient:
+    return OpenAICompatibleClient(provider, http_post=http_post)
