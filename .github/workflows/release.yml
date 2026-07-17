@@ -9,8 +9,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - name: Install package
@@ -38,10 +38,10 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - name: Read version
@@ -55,10 +55,13 @@ jobs:
           PY
       - name: Check release state
         id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           publish=true
-          if git rev-parse -q --verify "refs/tags/${{ steps.version.outputs.tag }}" >/dev/null; then
-            publish=false
+          create_release=true
+          if gh release view "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            create_release=false
           fi
           if python - <<'PY'
           import json
@@ -79,8 +82,9 @@ jobs:
             publish=false
           fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "create_release=$create_release" >> "$GITHUB_OUTPUT"
       - name: Create GitHub release
-        if: steps.release.outputs.publish == 'true'
+        if: steps.release.outputs.publish == 'true' && steps.release.outputs.create_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -98,7 +102,7 @@ jobs:
           from epub_dual_language.version import __version__
           assert version('epub-dual-language') == __version__
           PY
-          python -m build
+          python -m build --outdir dist/pypi
           python calibre_plugin/build.py
           python - <<'PY'
           import hashlib
@@ -115,7 +119,9 @@ jobs:
         if: steps.release.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ steps.version.outputs.tag }}" dist/epub_dual_language_calibre_plugin.zip dist/epub_dual_language_calibre_plugin.zip.sha256
+        run: gh release upload --clobber "${{ steps.version.outputs.tag }}" dist/epub_dual_language_calibre_plugin.zip dist/epub_dual_language_calibre_plugin.zip.sha256
       - name: Publish package to PyPI
         if: steps.release.outputs.publish == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi

@@ -8,8 +8,8 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with: {python-version: "3.11"}
       - run: python -m pip install --upgrade pip build
       - run: python -m pip install -e ".[dev]"
@@ -53,7 +53,7 @@ jobs:
           )
           PY
       - name: Upload plugin ZIP for Calibre smoke test
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: calibre-plugin-build-${{ github.sha }}
           path: |
@@ -70,11 +70,11 @@ jobs:
       CALIBRE_CONFIG_DIRECTORY: ${{ github.workspace }}/build/calibre-config
       QT_QPA_PLATFORM: offscreen
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with: {python-version: "3.11"}
       - name: Download plugin artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v6
         with:
           name: calibre-plugin-build-${{ github.sha }}
           path: dist
@@ -87,7 +87,7 @@ jobs:
             install_dir="$RUNNER_TEMP/calibre-bin" \
             isolated=y \
             version="$CALIBRE_VERSION"
-          echo "$RUNNER_TEMP/calibre-bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/calibre-bin/calibre" >> "$GITHUB_PATH"
       - name: Install and list packaged plugin
         run: |
           mkdir -p "$CALIBRE_CONFIG_DIRECTORY"
@@ -116,12 +116,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download verified plugin
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v6
         with:
           name: calibre-plugin-build-${{ github.sha }}
           path: dist
       - name: Publish verified plugin ZIP from this run
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: epub-dual-language-calibre-plugin-${{ github.sha }}
           path: |
