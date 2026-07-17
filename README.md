@@ -2,11 +2,11 @@
 
 A Python CLI that turns an EPUB into a dual-language EPUB using OpenRouter.
 
-The default output is paragraph aligned:
+The default output keeps paragraph-style reading, with long paragraphs split into five-sentence groups:
 
 ```text
-Original paragraph
-Translated paragraph
+Original sentence group
+Translated sentence group
 ```
 
 This tends to work well for novels and essays because both languages stay close together without interrupting every sentence.
@@ -114,8 +114,9 @@ epub-dual-language INPUT_EPUB TARGET_LANGUAGE \
   --chunking tokens \
   --max-tokens 4000 \
   --layout paragraph \
+  --sentences-per-unit 5 \
   --translation-style italic-muted \
-  --translator-notes \
+  --translator-notes / --no-translator-notes \
   --limit-units 30 \
   --output output/sample.dual.epub
 ```
@@ -126,11 +127,12 @@ Important options:
 - `--fallback-model`: optional model used only when one isolated passage fails with the primary model.
 - `--api-attempts`: attempts for temporary connection, timeout, HTTP 408/429, or HTTP 5xx failures. Default: `3`.
 - `--api-timeout`: timeout in seconds for each API request. Default: `120`.
-- `--max-tokens`: estimated input budget for each initial translation batch. Default: `6000`.
-- `--chunking`: `tokens` or `chapters`.
-- `--layout`: `paragraph` or `sentence`.
-- `--translation-style`: `italic`, `muted`, `italic-muted`, or `plain`.
-- `--translator-notes`: permits rare, short translator notes.
+- `--max-tokens`: estimated input budget for each initial translation batch. Default: `4000`.
+- `--chunking`: `tokens` or `chapters`. Default: `tokens`.
+- `--layout`: `paragraph` or `sentence`. Default: `paragraph`.
+- `--sentences-per-unit`: with `--layout paragraph`, splits long paragraphs into groups of N consecutive sentences and interleaves each original group with its translation. Default: `5`.
+- `--translation-style`: `italic`, `muted`, `italic-muted`, or `plain`. Default: `italic-muted`.
+- `--translator-notes` / `--no-translator-notes`: permits rare, short translator notes. Default: enabled.
 - `--limit-units`: translates only the first N extracted units.
 - `--dry-run`: creates a sample EPUB without calling OpenRouter.
 
@@ -208,14 +210,24 @@ unresolved items. It does not pay to translate the successful prefix again.
 
 ## Layouts
 
-`--layout paragraph` is the default and recommended mode for reading:
+`--layout paragraph --sentences-per-unit 5` is the default and recommended mode for reading long literary paragraphs:
 
 ```text
-Original paragraph
-Translated paragraph
+Original sentence group
+Translated sentence group
+Original sentence group
+Translated sentence group
 ```
 
+If a paragraph fits into one sentence group, the output remains simple paragraph alignment.
+
 `--layout sentence` alternates original and translated sentences inside each paragraph. It can be useful for language study, but it is less pleasant for uninterrupted reading.
+
+For very long paragraphs, use `--sentences-per-unit N` with `--layout paragraph` to translate smaller groups of consecutive sentences and render them as original group, translated group, original group, translated group:
+
+```bash
+epub-dual-language "book.epub" "Spanish" --layout paragraph --sentences-per-unit 5
+```
 
 ## Translation Styling
 
@@ -234,11 +246,13 @@ Available styles:
 
 ## Translator Notes
 
-Use `--translator-notes` to let the model add rare, short notes in square brackets for genuinely important archaic, historical, or culturally specific references:
+Translator notes are enabled by default. This lets the model add rare, short notes in square brackets for genuinely important archaic, historical, or culturally specific references:
 
 ```bash
 epub-dual-language "path/to/book.epub" "English" --translator-notes
 ```
+
+Disable them with `--no-translator-notes`.
 
 The prompt explicitly asks the model not to explain ordinary lines or add notes everywhere.
 

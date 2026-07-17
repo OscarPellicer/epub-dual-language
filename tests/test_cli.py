@@ -1,6 +1,17 @@
 import os
 
-from epub_dual_language.cli import load_environment
+from epub_dual_language.cli import build_parser, load_environment
+
+
+def test_parser_defaults_match_launch_configuration() -> None:
+    args = build_parser().parse_args(["book.epub", "Spanish"])
+
+    assert args.chunking == "tokens"
+    assert args.max_tokens == 4000
+    assert args.layout == "paragraph"
+    assert args.sentences_per_unit == 5
+    assert args.translation_style == "italic-muted"
+    assert args.translator_notes is True
 
 
 def test_load_environment_reads_dotenv_from_calling_directory(tmp_path, monkeypatch) -> None:

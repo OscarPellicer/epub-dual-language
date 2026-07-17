@@ -1,4 +1,4 @@
-from epub_dual_language.chunking import TextUnit, make_chunks, split_sentences
+from epub_dual_language.chunking import TextUnit, group_sentences, make_chunks, split_sentences
 
 
 def test_token_chunking_packs_across_spine_item_boundaries() -> None:
@@ -33,4 +33,18 @@ def test_split_sentences() -> None:
         "Hallo Welt.",
         "Wie geht es?",
         "Gut!",
+    ]
+
+
+def test_split_sentences_ignores_ellipsis() -> None:
+    assert split_sentences("Il attendit... Puis il partit. Enfin!") == [
+        "Il attendit... Puis il partit.",
+        "Enfin!",
+    ]
+
+
+def test_group_sentences() -> None:
+    assert group_sentences("One. Two? Three! Four.", 2) == [
+        "One. Two?",
+        "Three! Four.",
     ]

@@ -1,6 +1,11 @@
 from bs4 import BeautifulSoup
 
-from epub_dual_language.epub_processor import _book_context_from_metadata, _extract_units
+from epub_dual_language.epub_processor import (
+    _book_context_from_metadata,
+    _extract_units,
+    _html_named_entities_to_unicode,
+    _insert_paragraph_translations,
+)
 
 
 def test_extract_units_includes_headings_and_paragraph_divs() -> None:
@@ -45,6 +50,75 @@ def test_extract_units_treats_table_as_one_fragment() -> None:
     assert units[0][1].name == "table"
     assert "<table" in units[0][0].text
     assert "<td>Breakfast</td>" in units[0][0].text
+
+
+def test_extract_units_can_group_paragraph_sentences() -> None:
+    soup = BeautifulSoup(
+        """
+        <html><body>
+          <p>One. Two? Three! Four.</p>
+        </body></html>
+        """,
+        "xml",
+    )
+
+    units = _extract_units("chapter", soup, "paragraph", None, 0, sentences_per_unit=2)
+
+    assert [unit.text for unit, _tag in units] == [
+        "One. Two?",
+        "Three! Four.",
+    ]
+    assert units[0][1] is units[1][1]
+
+
+def test_insert_paragraph_translations_preserves_group_order() -> None:
+    soup = BeautifulSoup("<html><body><p>Original.</p></body></html>", "xml")
+
+    _insert_paragraph_translations(
+        soup.p,
+        [
+            ("First original.", "First translation."),
+            ("Second original.", "Second translation."),
+        ],
+        "plain",
+    )
+
+    assert [tag.get_text(strip=True) for tag in soup.body.find_all("p")] == [
+        "First original.",
+        "First translation.",
+        "Second original.",
+        "Second translation.",
+    ]
+
+
+def test_insert_paragraph_translations_keeps_single_original_intact() -> None:
+    soup = BeautifulSoup("<html><body><p>Original <em>text</em>.</p></body></html>", "xml")
+
+    _insert_paragraph_translations(soup.p, [("Original text.", "Translated text.")], "plain")
+
+    paragraphs = soup.body.find_all("p")
+    assert str(paragraphs[0]) == "<p>Original <em>text</em>.</p>"
+    assert paragraphs[1].get_text(strip=True) == "Translated text."
+
+
+def test_insert_paragraph_translations_preserves_html_named_apostrophes() -> None:
+    soup = BeautifulSoup("<html><body><p>Original.</p></body></html>", "xml")
+
+    _insert_paragraph_translations(
+        soup.p,
+        [("Original.", "C&rsquo;est l&rsquo;air d&rsquo;une chanson.")],
+        "plain",
+    )
+
+    assert soup.body.find_all("p")[1].get_text(strip=True) == (
+        "C\u2019est l\u2019air d\u2019une chanson."
+    )
+
+
+def test_html_named_entities_keep_escaped_markup_as_text() -> None:
+    assert _html_named_entities_to_unicode("&lt;em&gt;l&rsquo;air&lt;/em&gt;") == (
+        "&lt;em&gt;l\u2019air&lt;/em&gt;"
+    )
 
 
 def test_book_context_from_metadata() -> None:

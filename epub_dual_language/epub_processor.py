@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import html.entities
 from pathlib import Path
 import posixpath
 import re
@@ -12,7 +13,7 @@ from ebooklib import epub
 import ebooklib
 from tqdm import tqdm
 
-from .chunking import TextUnit, make_chunks, split_sentences
+from .chunking import TextUnit, group_sentences, make_chunks, split_sentences
 from .openrouter import BookContext
 
 
@@ -55,6 +56,7 @@ STYLE_BLOCK = """
   display: inline;
 }
 """.strip()
+XML_PREDEFINED_ENTITIES = {"amp", "lt", "gt", "apos", "quot"}
 
 
 TranslateBatch = Callable[[list[str], BookContext], list[str]]
@@ -69,6 +71,7 @@ def translate_epub(
     chunking_strategy: str = "tokens",
     max_tokens: int = 1800,
     layout: str = "paragraph",
+    sentences_per_unit: int | None = None,
     translation_style: str = "italic",
     limit_units: int | None = None,
     dry_run: bool = False,
@@ -92,8 +95,18 @@ def translate_epub(
         )
         for item in document_items:
             item_zip_path = _zip_item_path(zip_base_path, item.get_name())
-            soup = BeautifulSoup(source_epub.read(item_zip_path), "xml")
-            item_units = _extract_units(item.get_id(), soup, layout, limit_units, len(units))
+            soup = BeautifulSoup(
+                _html_named_entities_to_unicode(source_epub.read(item_zip_path)),
+                "xml",
+            )
+            item_units = _extract_units(
+                item.get_id(),
+                soup,
+                layout,
+                limit_units,
+                len(units),
+                sentences_per_unit,
+            )
             for unit, tag in item_units:
                 units.append(unit)
                 unit_index[(unit.item_id, unit.unit_id)] = tag
@@ -104,6 +117,7 @@ def translate_epub(
 
     chunks = make_chunks(units, chunking_strategy, max_tokens)
     translated_count = 0
+    paragraph_translations: dict[int, tuple[Tag, list[tuple[str, str]]]] = {}
     sentence_translations: dict[int, tuple[Tag, list[tuple[str, str]]]] = {}
 
     progress = tqdm(chunks, desc="Translating chunks", unit="chunk")
@@ -122,8 +136,14 @@ def translate_epub(
                     sentence_translations[tag_key] = (tag, [])
                 sentence_translations[tag_key][1].append((unit.text, translation))
             else:
-                _insert_paragraph_translation(tag, translation, translation_style)
+                tag_key = id(tag)
+                if tag_key not in paragraph_translations:
+                    paragraph_translations[tag_key] = (tag, [])
+                paragraph_translations[tag_key][1].append((unit.text, translation))
             translated_count += 1
+
+    for tag, pairs in paragraph_translations.values():
+        _insert_paragraph_translations(tag, pairs, translation_style)
 
     for tag, pairs in sentence_translations.values():
         _insert_sentence_translations(tag, pairs, translation_style)
@@ -148,6 +168,7 @@ def _legacy_translate_epub(
     chunking_strategy: str = "tokens",
     max_tokens: int = 1800,
     layout: str = "paragraph",
+    sentences_per_unit: int | None = None,
     translation_style: str = "italic",
     limit_units: int | None = None,
     dry_run: bool = False,
@@ -159,8 +180,18 @@ def _legacy_translate_epub(
     units: list[TextUnit] = []
 
     for item in document_items:
-        soup = BeautifulSoup(item.get_content(), "xml")
-        item_units = _extract_units(item.get_id(), soup, layout, limit_units, len(units))
+        soup = BeautifulSoup(
+            _html_named_entities_to_unicode(item.get_content()),
+            "xml",
+        )
+        item_units = _extract_units(
+            item.get_id(),
+            soup,
+            layout,
+            limit_units,
+            len(units),
+            sentences_per_unit,
+        )
         for unit, tag in item_units:
             units.append(unit)
             unit_index[(unit.item_id, unit.unit_id)] = tag
@@ -170,6 +201,7 @@ def _legacy_translate_epub(
 
     chunks = make_chunks(units, chunking_strategy, max_tokens)
     translated_count = 0
+    paragraph_translations: dict[int, tuple[Tag, list[tuple[str, str]]]] = {}
     sentence_translations: dict[int, tuple[Tag, list[tuple[str, str]]]] = {}
 
     progress = tqdm(chunks, desc="Translating chunks", unit="chunk")
@@ -188,8 +220,14 @@ def _legacy_translate_epub(
                     sentence_translations[tag_key] = (tag, [])
                 sentence_translations[tag_key][1].append((unit.text, translation))
             else:
-                _insert_paragraph_translation(tag, translation, translation_style)
+                tag_key = id(tag)
+                if tag_key not in paragraph_translations:
+                    paragraph_translations[tag_key] = (tag, [])
+                paragraph_translations[tag_key][1].append((unit.text, translation))
             translated_count += 1
+
+    for tag, pairs in paragraph_translations.values():
+        _insert_paragraph_translations(tag, pairs, translation_style)
 
     for tag, pairs in sentence_translations.values():
         _insert_sentence_translations(tag, pairs, translation_style)
@@ -344,6 +382,7 @@ def _extract_units(
     layout: str,
     limit_units: int | None,
     existing_count: int,
+    sentences_per_unit: int | None = None,
 ) -> list[tuple[TextUnit, Tag]]:
     body = soup.find("body")
     if body is None:
@@ -365,7 +404,12 @@ def _extract_units(
         if not text:
             continue
 
-        pieces = split_sentences(text) if layout == "sentence" else [text]
+        if layout == "sentence":
+            pieces = split_sentences(text)
+        elif sentences_per_unit is not None and tag.name != "table":
+            pieces = group_sentences(text, sentences_per_unit)
+        else:
+            pieces = [text]
         for piece in pieces:
             if limit_units is not None and existing_count + len(pairs) >= limit_units:
                 return pairs
@@ -396,6 +440,57 @@ def _is_translatable_tag(tag: Tag) -> bool:
     return not tag.find(TRANSLATABLE_TAGS | OPTIONAL_TRANSLATABLE_TAGS)
 
 
+def _insert_paragraph_translations(
+    tag: Tag,
+    pairs: list[tuple[str, str]],
+    translation_style: str,
+) -> None:
+    if len(pairs) == 1:
+        _insert_paragraph_translation_after(tag, tag, pairs[0][1], translation_style)
+        return
+
+    tag.clear()
+    for child in _fragment_children(tag, pairs[0][0]):
+        tag.append(child)
+
+    anchor = tag
+    for index, (original, translation) in enumerate(pairs):
+        if index:
+            anchor = _insert_original_paragraph_after(anchor, tag, original)
+        anchor = _insert_paragraph_translation_after(anchor, tag, translation, translation_style)
+
+
+def _insert_original_paragraph_after(anchor: Tag, source_tag: Tag, original: str) -> Tag:
+    original_tag = source_tag.__copy__()
+    original_tag.clear()
+    for child in _fragment_children(source_tag, original):
+        original_tag.append(child)
+    anchor.insert_after(original_tag)
+    return original_tag
+
+
+def _insert_paragraph_translation_after(
+    anchor: Tag,
+    source_tag: Tag,
+    translation: str,
+    translation_style: str,
+) -> Tag:
+    if source_tag.name == "table":
+        return _insert_table_translation_after(anchor, source_tag, translation, translation_style)
+
+    translated = source_tag.__copy__()
+    translated.clear()
+    translated["class"] = _with_class(
+        translated,
+        "dual-translation",
+        _style_class(translation_style),
+    )
+    for child in _fragment_children(source_tag, translation):
+        translated.append(child)
+    anchor.insert_after(translated)
+    return translated
+
+
 def _insert_paragraph_translation(tag: Tag, translation: str, translation_style: str) -> None:
     if tag.name == "table":
         _insert_table_translation(tag, translation, translation_style)
@@ -414,18 +509,28 @@ def _insert_paragraph_translation(tag: Tag, translation: str, translation_style:
 
 
 def _insert_table_translation(tag: Tag, translation: str, translation_style: str) -> None:
-    translated_table = _first_fragment_tag(translation, tag.name)
+    _insert_table_translation_after(tag, tag, translation, translation_style)
+
+
+def _insert_table_translation_after(
+    anchor: Tag,
+    source_tag: Tag,
+    translation: str,
+    translation_style: str,
+) -> Tag:
+    translated_table = _first_fragment_tag(translation, source_tag.name)
     if translated_table is None:
-        translated_table = tag.__copy__()
+        translated_table = source_tag.__copy__()
         translated_table.clear()
-        for child in _fragment_children(tag, translation):
+        for child in _fragment_children(source_tag, translation):
             translated_table.append(child)
     translated_table["class"] = _with_class(
         translated_table,
         "dual-translation",
         _style_class(translation_style),
     )
-    tag.insert_after(translated_table)
+    anchor.insert_after(translated_table)
+    return translated_table
 
 
 def _insert_sentence_translations(
@@ -473,25 +578,52 @@ def _source_fragment(tag: Tag) -> str:
 
 
 def _first_fragment_tag(fragment: str, tag_name: str) -> Tag | None:
-    wrapper = BeautifulSoup(f"<root>{fragment}</root>", "xml")
+    wrapper = BeautifulSoup(
+        f"<root>{_html_named_entities_to_unicode(fragment)}</root>",
+        "xml",
+    )
     found = wrapper.find(tag_name)
     return found.extract() if found is not None else None
 
 
 def _fragment_children(context_tag: Tag, fragment: str) -> list:
     soup = _document_soup(context_tag)
-    wrapper = BeautifulSoup(f"<root>{fragment}</root>", "xml")
+    wrapper = BeautifulSoup(
+        f"<root>{_html_named_entities_to_unicode(fragment)}</root>",
+        "xml",
+    )
     root = wrapper.find("root")
     if root is None:
         return [fragment]
     children = []
     for child in list(root.contents):
-        parsed = BeautifulSoup(str(child), "xml")
+        parsed = BeautifulSoup(
+            _html_named_entities_to_unicode(str(child)),
+            "xml",
+        )
         if parsed.contents:
             children.append(parsed.contents[0])
         else:
             children.append(soup.new_string(str(child)))
     return children
+
+
+def _html_named_entities_to_unicode(markup: bytes | str) -> str:
+    if isinstance(markup, bytes):
+        text = markup.decode("utf-8", errors="replace")
+    else:
+        text = markup
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in XML_PREDEFINED_ENTITIES:
+            return match.group(0)
+        replacement = html.entities.html5.get(f"{name};")
+        if replacement is None:
+            return match.group(0)
+        return replacement
+
+    return re.sub(r"&([A-Za-z][A-Za-z0-9]+);", replace, text)
 
 
 def _document_soup(tag: Tag) -> BeautifulSoup:

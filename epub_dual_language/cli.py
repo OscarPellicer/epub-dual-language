@@ -11,6 +11,12 @@ from .openrouter import BookContext, OpenRouterClient, OpenRouterConfig
 
 
 DEFAULT_MODEL = "google/gemini-3-flash-preview"
+DEFAULT_CHUNKING = "tokens"
+DEFAULT_MAX_TOKENS = 4000
+DEFAULT_LAYOUT = "paragraph"
+DEFAULT_SENTENCES_PER_UNIT = 5
+DEFAULT_TRANSLATION_STYLE = "italic-muted"
+DEFAULT_TRANSLATOR_NOTES = True
 
 
 def load_environment() -> None:
@@ -52,30 +58,40 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chunking",
         choices=("chapters", "tokens"),
-        default="tokens",
+        default=DEFAULT_CHUNKING,
         help="Chunk by EPUB spine chapters or by estimated token budget.",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=6000,
+        default=DEFAULT_MAX_TOKENS,
         help="Estimated max input tokens per translation request for token chunking.",
     )
     parser.add_argument(
         "--layout",
         choices=("paragraph", "sentence"),
-        default="paragraph",
+        default=DEFAULT_LAYOUT,
         help="How to interleave original and translated text.",
+    )
+    parser.add_argument(
+        "--sentences-per-unit",
+        type=int,
+        default=DEFAULT_SENTENCES_PER_UNIT,
+        help=(
+            "For paragraph layout, split each paragraph into groups of N consecutive "
+            "sentences before translation."
+        ),
     )
     parser.add_argument(
         "--translation-style",
         choices=("italic", "muted", "italic-muted", "plain"),
-        default="italic",
+        default=DEFAULT_TRANSLATION_STYLE,
         help="Visual style for translated text in the output EPUB.",
     )
     parser.add_argument(
         "--translator-notes",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_TRANSLATOR_NOTES,
         help="Allow rare bracketed translator notes for important cultural or archaic references.",
     )
     parser.add_argument(
@@ -102,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--api-attempts must be at least 1.")
     if args.api_timeout < 1:
         parser.error("--api-timeout must be at least 1 second.")
+    if args.sentences_per_unit is not None and args.sentences_per_unit < 1:
+        parser.error("--sentences-per-unit must be at least 1.")
 
     output_path = args.output or args.input_epub.with_name(
         f"{args.input_epub.stem}.{args.target_language.lower()}.dual.epub"
@@ -141,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         chunking_strategy=args.chunking,
         max_tokens=args.max_tokens,
         layout=args.layout,
+        sentences_per_unit=args.sentences_per_unit,
         translation_style=args.translation_style,
         limit_units=args.limit_units,
         dry_run=args.dry_run,

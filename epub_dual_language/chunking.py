@@ -6,7 +6,7 @@ import re
 
 
 TOKEN_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
-SENTENCE_RE = re.compile(r"(?<=[.!?;:])\s+(?=[A-ZÄÖÜÁÉÍÓÚÀÈÌÒÙÂÊÎÔÛ0-9\"'“„])")
+SENTENCE_START_RE = re.compile(r"[A-ZÀ-ÖØ-Þ0-9\"'“„]")
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,48 @@ def split_sentences(text: str) -> list[str]:
     text = " ".join(text.split())
     if not text:
         return []
-    return [part.strip() for part in SENTENCE_RE.split(text) if part.strip()]
+
+    sentences: list[str] = []
+    start = 0
+    for index, char in enumerate(text):
+        if char not in ".!?;:":
+            continue
+        if char == "." and (
+            (index > 0 and text[index - 1] == ".")
+            or (index + 1 < len(text) and text[index + 1] == ".")
+        ):
+            continue
+
+        boundary = index + 1
+        while boundary < len(text) and text[boundary] in "\"'”’)]}":
+            boundary += 1
+        if boundary >= len(text):
+            continue
+        if not text[boundary].isspace():
+            continue
+
+        next_start = boundary
+        while next_start < len(text) and text[next_start].isspace():
+            next_start += 1
+        if next_start >= len(text) or not SENTENCE_START_RE.match(text[next_start]):
+            continue
+
+        sentences.append(text[start:boundary].strip())
+        start = next_start
+
+    sentences.append(text[start:].strip())
+    return [sentence for sentence in sentences if sentence]
+
+
+def group_sentences(text: str, sentences_per_group: int) -> list[str]:
+    if sentences_per_group < 1:
+        raise ValueError("sentences_per_group must be at least 1.")
+
+    sentences = split_sentences(text)
+    return [
+        " ".join(sentences[index : index + sentences_per_group])
+        for index in range(0, len(sentences), sentences_per_group)
+    ]
 
 
 def make_chunks(
