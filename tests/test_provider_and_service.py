@@ -7,6 +7,7 @@ import pytest
 
 from calibre_plugin.config import PluginSettings, deserialize_settings, serialize_settings
 from calibre_plugin.controller import options_from_settings, provider_from_settings, selected_epub
+from calibre_plugin import plugin_cli_arguments
 from epub_dual_language.diagnostics import sanitize_diagnostics
 from epub_dual_language.epub_validation import output_path_for, validate_epub
 from epub_dual_language.models import (
@@ -181,6 +182,13 @@ def test_plugin_configuration_is_serializable_without_qt() -> None:
     assert restored == settings
     assert options_from_settings(settings, dry_run=True).dry_run
     assert provider_from_settings(settings, "run-key").display_name == "Local"
+
+
+def test_plugin_cli_arguments_remove_calibre_program_name() -> None:
+    passed = ["EPUB Dual Language", "input.epub", "output.epub", "Spanish"]
+
+    assert plugin_cli_arguments(passed, "EPUB Dual Language") == passed[1:]
+    assert plugin_cli_arguments(passed[1:], "EPUB Dual Language") == passed[1:]
 
 
 def test_saved_credentials_are_scoped_to_provider() -> None:

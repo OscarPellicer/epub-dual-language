@@ -289,22 +289,15 @@ translation and non-EPUB formats are intentionally out of scope for the first ve
 
 The easiest installation source is the ZIP built by GitHub:
 
-- **Stable version:** download `epub_dual_language_calibre_plugin.zip` from the
+1. Download `epub_dual_language_calibre_plugin.zip` from the
   [latest GitHub release](https://github.com/OscarPellicer/epub-dual-language/releases/latest).
-- **Latest development build:** open the
-  [Plugin and package verification workflow](https://github.com/OscarPellicer/epub-dual-language/actions/workflows/plugin.yml),
-  choose the newest successful run, and download the
-  `epub-dual-language-calibre-plugin-<commit>` artifact from its **Artifacts** section.
-  GitHub may require you to be signed in to download workflow artifacts.
 
-The development artifact contains the plugin ZIP and its SHA-256 checksum. Extract the
-workflow artifact first; the file loaded into Calibre is
-`epub_dual_language_calibre_plugin.zip`, not the outer artifact archive.
-
-In Calibre, choose **Preferences → Plugins → Load plugin from file**, select the plugin
+2. In Calibre, choose **Preferences → Plugins → Load plugin from file**, select the plugin
 ZIP, approve the third-party-plugin warning, and restart Calibre if requested. Updating
-uses the same process with a newer ZIP. Plugin settings are stored in Calibre's plugin
+uses the same process with the newer ZIP. Plugin settings are stored in Calibre's plugin
 configuration and are not reset by rebuilding or replacing the ZIP.
+
+---
 
 Every push and pull request automatically runs the Python tests, builds and validates
 the Python package, builds and inspects the plugin ZIP, and uploads the ZIP/checksum as

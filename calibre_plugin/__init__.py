@@ -12,6 +12,14 @@ except ImportError:  # The build nests the shared core under this plugin namespa
     from .core.version import VERSION
 
 
+def plugin_cli_arguments(args, plugin_name):
+    """Remove the program-name element Calibre prepends to ``cli_main`` args."""
+    values = list(args)
+    if values and values[0] == plugin_name:
+        return values[1:]
+    return values
+
+
 class EpubDualLanguagePlugin(InterfaceActionBase):
     name = "EPUB Dual Language"
     description = "Create a separate bilingual EPUB from a selected Calibre EPUB."
@@ -46,7 +54,7 @@ class EpubDualLanguagePlugin(InterfaceActionBase):
         parser.add_argument("output_epub")
         parser.add_argument("target_language")
         parser.add_argument("--limit-units", type=int, default=10)
-        options = parser.parse_args(args)
+        options = parser.parse_args(plugin_cli_arguments(args, self.name))
 
         from pathlib import Path
         from calibre_plugins.epub_dual_language.core.models import TranslationOptions
