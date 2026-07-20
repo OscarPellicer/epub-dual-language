@@ -160,7 +160,8 @@ class EpubDualLanguageAction(InterfaceAction):
         if getattr(self, "_translation_active", False):
             QMessageBox.information(self.gui, "Translation in progress", "Finish or cancel the active translation first.")
             return
-        source, error = selected_epub(self._selected_epub_paths())
+        selected_ids = list(self.gui.library_view.get_selected_ids())
+        source, error = selected_epub(self._selected_epub_paths(selected_ids))
         if error:
             QMessageBox.warning(self.gui, "EPUB Dual Language", error)
             return
@@ -176,13 +177,14 @@ class EpubDualLanguageAction(InterfaceAction):
             run_settings,
             dialog.limit_units(),
             dialog.is_dry_run(),
+            selected_ids[0],
         )
 
     def show_settings(self):
         self.interface_action_base_plugin.do_user_config(parent=self.gui)
 
-    def _selected_epub_paths(self):
-        ids = list(self.gui.library_view.get_selected_ids())
+    def _selected_epub_paths(self, ids=None):
+        ids = list(self.gui.library_view.get_selected_ids()) if ids is None else list(ids)
         if len(ids) != 1:
             return [str(book_id) for book_id in ids]
         # library_view returns Calibre book ids.  The legacy facade's formats()
@@ -195,12 +197,39 @@ class EpubDualLanguageAction(InterfaceAction):
         path = db.format(book_id, "EPUB", as_path=True)
         return [path] if path else []
 
-    def _start_translation(self, source, settings, limit_units, dry_run=False):
+    def _start_translation(
+        self,
+        source,
+        settings,
+        limit_units,
+        dry_run=False,
+        source_book_id=None,
+        source_metadata=None,
+    ):
         if getattr(self, "_translation_active", False):
             return
+        if source_metadata is None:
+            if source_book_id is None:
+                raise ValueError("The source Calibre book ID is required.")
+            db = getattr(self.gui.current_db, "new_api", self.gui.current_db)
+            metadata = db.get_metadata(source_book_id)
+            deepcopy = getattr(metadata, "deepcopy", None)
+            source_metadata = deepcopy() if callable(deepcopy) else copy.copy(metadata)
         self._closing = False
         self._translation_active = True
-        self._last_run = (source, settings, limit_units, dry_run)
+        # Bind the metadata to the source book at job start. The selected row can
+        # change while this background translation is running or when Calibre
+        # refreshes its library view.
+        self._source_book_id = source_book_id
+        self._source_metadata = source_metadata
+        self._last_run = (
+            source,
+            settings,
+            limit_units,
+            dry_run,
+            source_book_id,
+            source_metadata,
+        )
         self._output_mode = settings.output_mode
         self._target_language = settings.target_language
         key_provider = provider_from_settings(settings, None)
@@ -295,9 +324,9 @@ class EpubDualLanguageAction(InterfaceAction):
                 # use that boundary so the plugin works across current
                 # Calibre releases without mixing incompatible signatures.
                 db = getattr(self.gui.current_db, "new_api", self.gui.current_db)
-                mi = db.get_metadata(self.gui.library_view.get_selected_ids()[0])
-                # Calibre Metadata has its own deepcopy implementation;
-                # ``copy.copy`` does not preserve its internal state.
+                # Use the metadata snapshot captured for the exact source book at
+                # job start, never the row that happens to be selected now.
+                mi = self._source_metadata
                 deepcopy = getattr(mi, "deepcopy", None)
                 translated_mi = deepcopy() if callable(deepcopy) else copy.copy(mi)
                 if getattr(translated_mi, "title", None):
