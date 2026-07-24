@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import time
 from threading import Event
 from typing import Mapping
 from urllib.parse import urlsplit, urlunsplit
@@ -202,6 +203,12 @@ class TranslationProgress:
     total: int
     message: str = ""
     current_chunk: int | None = None
+    elapsed_seconds: float = 0.0
+    remaining_seconds: float | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float | None = None
+    estimated_remaining_cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +218,45 @@ class TranslationResult:
     total_units: int
     cancelled: bool = False
     diagnostics: str = ""
+    elapsed_seconds: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float | None = None
+
+
+@dataclass
+class UsageTotals:
+    """Provider-reported usage accumulated across all requests."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float | None = None
+
+    def add(self, usage: Mapping[str, object] | None) -> None:
+        if not usage:
+            return
+        self.prompt_tokens += _nonnegative_int(
+            usage.get("prompt_tokens", usage.get("input_tokens", 0))
+        )
+        self.completion_tokens += _nonnegative_int(
+            usage.get("completion_tokens", usage.get("output_tokens", 0))
+        )
+        reported_cost = usage.get("cost")
+        if reported_cost is None:
+            reported_cost = usage.get("cost_usd")
+        try:
+            cost = float(reported_cost) if reported_cost is not None else None
+        except (TypeError, ValueError):
+            cost = None
+        if cost is not None and cost >= 0:
+            self.cost_usd = (self.cost_usd or 0.0) + cost
+
+
+def _nonnegative_int(value: object) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 class TranslationCancelled(RuntimeError):

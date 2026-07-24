@@ -43,19 +43,27 @@ def _serve(handler_type):
 
 def test_standard_library_transport_parses_success_and_status() -> None:
     handler = type("SuccessHandler", (_Handler,), {})
-    server = _serve(handler)
-    try:
-        response = post(
-            f"http://127.0.0.1:{server.server_port}/chat/completions",
-            headers={"Authorization": "Bearer test"},
-            json={"model": "test"},
-            timeout=2,
-        )
-        assert response.ok
-        assert response.json() == {"ok": True}
-    finally:
-        server.shutdown()
-        server.server_close()
+    # Some Windows endpoint-security products occasionally abort the first
+    # newly-created loopback connection. Recreate the isolated server once;
+    # this tests response parsing rather than OS socket policy.
+    for attempt in range(2):
+        server = _serve(handler)
+        try:
+            response = post(
+                f"http://127.0.0.1:{server.server_port}/chat/completions",
+                headers={"Authorization": "Bearer test"},
+                json={"model": "test"},
+                timeout=2,
+            )
+            assert response.ok
+            assert response.json() == {"ok": True}
+            break
+        except http_transport.TransportRequestError:
+            if attempt:
+                raise
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 def test_standard_library_transport_does_not_follow_redirects() -> None:

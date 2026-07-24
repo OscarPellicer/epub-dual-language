@@ -4,9 +4,9 @@
 
 <img src="calibre_plugin/images/icon.png" width="64" height="64" align="left" alt="EPUB Dual Language icon" style="margin-right: 20px;" />
 
-EPUB Dual Language provides two ways to create a separate bilingual EPUB from an
-existing EPUB: a command-line interface (CLI) and a Calibre desktop plugin. Both
-interfaces use the same translation and EPUB-processing core, so the output behavior
+EPUB Dual Language provides two ways to create a separate bilingual ebook: a
+command-line interface (CLI) and a Calibre desktop plugin. Both interfaces normalize
+books through the same EPUB translation core, so the output behavior
 is designed to remain consistent.
 
 ## Choose an interface
@@ -14,16 +14,17 @@ is designed to remain consistent.
 ### CLI - overview
 
 Use the `epub-dual-language` command when you want a scriptable or terminal-based
-workflow. It accepts an EPUB path and target language, supports dry runs and detailed
-translation options, and writes a separate output EPUB. The CLI uses your selected
+workflow. It accepts any input and output format supported by an installed Calibre,
+supports dry runs and detailed translation options, and writes a separate output book.
+EPUB-to-EPUB works without Calibre. The CLI uses your selected
 provider credentials from the shell or a local `.env` file. See the [CLI installation](#installation), [CLI usage](#basic-usage) for installation, configuration, and usage.
 
 ### Calibre plugin - overview
 
 Use the Calibre plugin when your books are already in a Calibre library. Select one
-book with an EPUB format, choose `Dual Language` from the toolbar or book context menu,
+book, choose `Dual Language` from the toolbar or book context menu,
 and start the translation from the GUI. The plugin runs inside Calibre's bundled
-Python runtime, performs work in the background, and adds the completed bilingual EPUB
+Python runtime, performs work in the background, and adds the completed bilingual book
 as a separate Calibre book by default. It does not replace the original book, support
 batch translation, or require a separate Python installation for normal use. See the [Calibre plugin guide](#calibre-plugin) for installation, configuration, and usage.
 
@@ -31,7 +32,8 @@ These are two interfaces to one shared core, not two different translation produ
 
 ## Features
 
-- Translates EPUB books with OpenRouter chat models.
+- Accepts Calibre-supported input and output formats through an EPUB pivot.
+- Translates with OpenRouter, OpenAI, or custom OpenAI-compatible services.
 - Preserves the original EPUB container and stylesheet links.
 - Produces a separate dual-language edition with updated title and EPUB identifiers.
 - Supports paragraph or sentence interleaving.
@@ -156,7 +158,22 @@ Important options:
 
 ## Metadata
 
-The generated EPUB is marked as a separate dual-language edition.
+The generated book is marked as a separate dual-language edition. Translation always
+uses an EPUB internally:
+
+```text
+input format -> temporary EPUB -> bilingual EPUB -> requested output format
+```
+
+The command prints the exact route before starting. A non-EPUB input or output requires
+Calibre's `ebook-convert` on `PATH`; alternatively pass `--calibre-path` or set
+`EPUB_TRANSLATOR_CALIBRE_PATH`. Compatibility is determined by the installed Calibre
+version. Use `--dry-run` to exercise the complete route without an API key or paid
+request.
+
+DRM-protected books cannot be converted. PDF and image-heavy inputs are best effort:
+scanned books need OCR, and fixed-layout conversions may lose reading order or styling.
+EPUB is therefore the recommended output when fidelity matters.
 
 For example, an input title like:
 
@@ -277,9 +294,11 @@ The prompt explicitly asks the model not to explain ordinary lines or add notes 
 ## Calibre plugin
 
 The repository also contains a focused Calibre InterfaceAction plugin. It creates a
-separate dual-language EPUB from one selected Calibre book and uses the same EPUB
-processor and provider client as the CLI. The original book is never modified. Batch
-translation and non-EPUB formats are intentionally out of scope for the first version.
+separate dual-language book from one selected Calibre book and uses the same conversion
+pipeline, EPUB processor, and provider client as the CLI. The original book is never
+modified. The run dialog offers the formats stored for the selected book, output
+formats exposed by Calibre, and a visible conversion route. Batch translation remains
+out of scope.
 
 ### Plugin installation and updating
 
@@ -302,8 +321,9 @@ configuration and are not reset by rebuilding or replacing the ZIP.
 Every push and pull request automatically runs the Python tests, builds and validates
 the Python package, builds and inspects the plugin ZIP, and uploads the ZIP/checksum as
 a workflow artifact. CI then installs pinned Calibre 8.16.2 in an isolated directory,
-installs the generated ZIP, verifies plugin registration, and creates a dry-run EPUB
-through the installed plugin. No provider credentials or paid API requests are used.
+installs the generated ZIP, verifies plugin registration, creates a dry-run AZW3 through
+the installed plugin, converts it back to EPUB, and verifies the bilingual marker. No
+provider credentials or paid API requests are used.
 
 The plugin is not an automatic installer. A future stable release may be submitted to
 the Calibre/MobileRead community plugin index so Calibre can announce updates.
@@ -359,9 +379,10 @@ specific wheels or require Conda, pip, `requests`, or an external Python runtime
 normal Calibre users. Its standard-library HTTPS fallback uses TLS verification and
 rejects redirects. BeautifulSoup and lxml are supplied by the tested Calibre runtime.
 
-The current development release supports one selected EPUB, dry-run/sample mode, and
-separate-edition output. It does not support batch translation, non-EPUB formats, or an
-automatic updater. The packaged core, plugin registration, settings/run widgets, and
+The current development release supports one selected book, Calibre-backed format
+conversion, dry-run/sample mode, and separate-edition output. It does not support batch
+translation or an automatic updater. The packaged core, plugin registration,
+settings/run widgets, and
 isolated-library insertion callback have been exercised locally with Calibre 8.16.2;
 an end-to-end toolbar click and paid network translation still require a local manual
 GUI test.
@@ -369,8 +390,9 @@ GUI test.
 ### Testing the plugin without an API
 
 In the per-book dialog, enable **Test mode (do not contact the API)**. The plugin creates
-a valid EPUB containing visibly marked dry-run translations while using the same EPUB
-processing, progress, output-validation, and library-insertion paths as a normal run.
+a valid book containing visibly marked dry-run translations while using the same
+conversion, EPUB processing, progress, output-validation, and library-insertion paths
+as a normal run.
 No API key is required and no network request is made. Use **Optional sample limit** to
 keep the test book small.
 

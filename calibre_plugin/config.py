@@ -26,6 +26,7 @@ class PluginSettings:
     output_mode: str = "library"
     output_directory: str = ""
     output_naming: str = "suffix"
+    output_format: str = "EPUB"
     chunking_strategy: str = "tokens"
     max_tokens: int = 4000
     retries: int = 3

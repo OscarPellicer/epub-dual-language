@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "epub-dual-language"
 dynamic = ["version"]
-description = "Create dual-language EPUB books with OpenRouter translations."
+description = "Create dual-language ebooks through an EPUB core and Calibre conversion."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -22,7 +22,7 @@ def plugin_cli_arguments(args, plugin_name):
 
 class EpubDualLanguagePlugin(InterfaceActionBase):
     name = "EPUB Dual Language"
-    description = "Create a separate bilingual EPUB from a selected Calibre EPUB."
+    description = "Create a separate bilingual ebook from a selected Calibre book."
     supported_platforms = ["windows", "osx", "linux"]
     author = "Oscar Pellicer"
     version = VERSION
@@ -48,7 +48,7 @@ class EpubDualLanguagePlugin(InterfaceActionBase):
 
         parser = argparse.ArgumentParser(
             prog="calibre-debug -r 'EPUB Dual Language' --",
-            description="Create a dry-run dual-language EPUB using the installed plugin.",
+            description="Create a dry-run dual-language ebook using the installed plugin.",
         )
         parser.add_argument("input_epub")
         parser.add_argument("output_epub")

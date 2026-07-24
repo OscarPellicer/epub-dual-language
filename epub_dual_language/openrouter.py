@@ -11,7 +11,7 @@ try:
 except ImportError:  # Calibre does not ship requests in all supported releases.
     requests = None  # type: ignore[assignment]
 
-from .models import ProviderConfig, normalize_base_url
+from .models import ProviderConfig, UsageTotals, normalize_base_url
 from .diagnostics import sanitize_diagnostics
 from .http_transport import (
     TransportConnectionError,
@@ -84,6 +84,7 @@ class OpenRouterClient:
             )
         self.config = config
         self._http_post = http_post
+        self.usage = UsageTotals()
 
     def translate_batch(
         self,
@@ -317,12 +318,16 @@ class OpenRouterClient:
             )
 
         try:
-            choice = response.json()["choices"][0]
+            response_data = response.json()
+            choice = response_data["choices"][0]
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise FatalOpenRouterError(
                 f"{self.config.display_name} returned an unexpected API response structure."
             ) from exc
+        usage = response_data.get("usage")
+        if isinstance(usage, dict):
+            self.usage.add(usage)
 
         finish_reason = choice.get("finish_reason", "unknown")
         try:

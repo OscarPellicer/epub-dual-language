@@ -98,8 +98,9 @@ jobs:
         run: |
           python .github/scripts/create_test_epub.py
           calibre-debug -r "EPUB Dual Language" -- \
-            build/ci-input.epub build/ci-output.epub Spanish --limit-units 2
-          test -s build/ci-output.epub
+            build/ci-input.epub build/ci-output.azw3 Spanish --limit-units 2
+          test -s build/ci-output.azw3
+          ebook-convert build/ci-output.azw3 build/ci-output.epub
           python - <<'PY'
           from pathlib import Path
           from zipfile import ZipFile

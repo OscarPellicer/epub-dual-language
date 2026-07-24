@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import copy
 import tempfile
+import time
 
 from calibre.gui2.actions import InterfaceAction
 from qt.core import (
@@ -22,7 +23,7 @@ from calibre_plugins.epub_dual_language.controller import (
     saved_key_for_settings,
     options_from_settings,
     provider_from_settings,
-    selected_epub,
+    selected_book,
 )
 from calibre_plugins.epub_dual_language.dialogs.run import RunDialog
 from calibre_plugins.epub_dual_language.dialogs.settings import PREFS
@@ -161,15 +162,24 @@ class EpubDualLanguageAction(InterfaceAction):
             QMessageBox.information(self.gui, "Translation in progress", "Finish or cancel the active translation first.")
             return
         selected_ids = list(self.gui.library_view.get_selected_ids())
-        source, error = selected_epub(self._selected_epub_paths(selected_ids))
+        available_inputs = self._selected_book_formats(selected_ids)
+        source, error = selected_book(
+            [next(iter(available_inputs.values()))] if available_inputs else []
+        )
         if error:
             QMessageBox.warning(self.gui, "EPUB Dual Language", error)
             return
         settings = load_settings(PREFS)
-        dialog = RunDialog(settings, self.gui)
+        dialog = RunDialog(
+            settings,
+            tuple(available_inputs),
+            self._available_output_formats(),
+            self.gui,
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         run_settings = dialog.values(settings)
+        source = available_inputs[dialog.selected_input_format()]
         if dialog.save_defaults.isChecked():
             save_settings(PREFS, run_settings)
         self._start_translation(
@@ -183,19 +193,40 @@ class EpubDualLanguageAction(InterfaceAction):
     def show_settings(self):
         self.interface_action_base_plugin.do_user_config(parent=self.gui)
 
-    def _selected_epub_paths(self, ids=None):
+    def _selected_book_formats(self, ids=None):
         ids = list(self.gui.library_view.get_selected_ids()) if ids is None else list(ids)
         if len(ids) != 1:
-            return [str(book_id) for book_id in ids]
+            return {}
         # library_view returns Calibre book ids.  The legacy facade's formats()
         # method expects a row index; use the modern cache, whose API is id-based.
         db = getattr(self.gui.current_db, "new_api", self.gui.current_db)
         book_id = ids[0]
         formats = {str(fmt).upper() for fmt in (db.formats(book_id) or [])}
-        if "EPUB" not in formats:
-            return [Path("selected-book-without-epub.missing")]
-        path = db.format(book_id, "EPUB", as_path=True)
-        return [path] if path else []
+        priority = ("EPUB", "AZW3", "MOBI", "DOCX", "FB2", "HTMLZ", "PDF", "TXT")
+        ordered = sorted(formats, key=lambda item: (priority.index(item) if item in priority else len(priority), item))
+        result = {}
+        for fmt in ordered:
+            path = db.format(book_id, fmt, as_path=True)
+            if path:
+                result[fmt] = Path(path)
+        return result
+
+    def _selected_epub_paths(self, ids=None):
+        """Compatibility helper retained for tests and older plugin calls."""
+        formats = self._selected_book_formats(ids)
+        return list(formats.values())[:1]
+
+    @staticmethod
+    def _available_output_formats():
+        try:
+            from calibre.customize.ui import available_output_formats
+
+            values = tuple(sorted(str(value).upper() for value in available_output_formats()))
+            if values:
+                return values
+        except Exception:
+            pass
+        return ("EPUB", "AZW3", "MOBI", "PDF", "DOCX", "FB2", "HTMLZ", "TXT")
 
     def _start_translation(
         self,
@@ -232,6 +263,7 @@ class EpubDualLanguageAction(InterfaceAction):
         )
         self._output_mode = settings.output_mode
         self._target_language = settings.target_language
+        self._output_format = settings.output_format.upper()
         key_provider = provider_from_settings(settings, None)
         try:
             from epub_dual_language.models import resolve_api_key
@@ -254,13 +286,14 @@ class EpubDualLanguageAction(InterfaceAction):
             settings.target_language,
             naming=settings.output_naming,
         )
+        output = output.with_suffix("." + self._output_format.lower())
         if settings.output_mode == "library":
             output = Path(tempfile.gettempdir()) / output.name
         self._output_path = output
 
         self._cancellation = CancellationToken()
         self._finishing = False
-        self._progress_dialog = QProgressDialog("Preparing EPUB translation...", "Cancel", 0, 0, self.gui)
+        self._progress_dialog = QProgressDialog("Preparing translation…", "Cancel", 0, 0, self.gui)
         self._progress_dialog.setWindowTitle("EPUB Dual Language")
         self._progress_dialog.setAutoClose(False)
         self._progress_dialog.canceled.connect(self._cancel_requested)
@@ -284,8 +317,23 @@ class EpubDualLanguageAction(InterfaceAction):
         if progress.total:
             self._progress_dialog.setRange(0, progress.total)
             self._progress_dialog.setValue(progress.completed)
-        if progress.message:
-            self._progress_dialog.setLabelText(progress.message)
+        message = progress.message or progress.stage.replace("-", " ").title()
+        timing = f"Time: {_format_duration(progress.elapsed_seconds)}"
+        if progress.remaining_seconds is not None:
+            estimated_total = progress.elapsed_seconds + progress.remaining_seconds
+            timing += f" / ~{_format_duration(estimated_total)}"
+        usage = progress.prompt_tokens + progress.completion_tokens
+        if progress.cost_usd is not None:
+            estimated_total_cost = progress.cost_usd
+            if progress.estimated_remaining_cost_usd is not None:
+                estimated_total_cost += progress.estimated_remaining_cost_usd
+            timing += (
+                f"\nCost: ${progress.cost_usd:.4f} / "
+                f"~${estimated_total_cost:.4f}"
+            )
+        elif usage:
+            timing += f"\nTokens: {usage:,}"
+        self._progress_dialog.setLabelText(f"{message}\n{timing}")
 
     def _cancel_requested(self):
         if getattr(self, "_finishing", False):
@@ -341,7 +389,7 @@ class EpubDualLanguageAction(InterfaceAction):
                 except (ImportError, TypeError, ValueError):
                     translated_mi.languages = [self._target_language]
                 ids, _duplicates = db.add_books(
-                    [(translated_mi, {"EPUB": str(result.output_path)})],
+                    [(translated_mi, {self._output_format: str(result.output_path)})],
                     add_duplicates=True,
                     preserve_uuid=False,
                 )
@@ -357,10 +405,15 @@ class EpubDualLanguageAction(InterfaceAction):
             QMessageBox.information(
                 self.gui,
                 "Translation complete",
-                f'Added "{title}" to the Calibre library as a separate book.',
+                f'Added "{title}" to the Calibre library as a separate '
+                f'{self._output_format} book.\n\n{_result_summary(result)}',
             )
             return
-        QMessageBox.information(self.gui, "Translation complete", f"Wrote {result.output_path}")
+        QMessageBox.information(
+            self.gui,
+            "Translation complete",
+            f"Wrote {result.output_path}\n\n{_result_summary(result)}",
+        )
 
     def _refresh_library_view_after_add(self, count):
         """Refresh Calibre's model after a main-thread database insertion.
@@ -453,3 +506,27 @@ class EpubDualLanguageAction(InterfaceAction):
         self._closing = True
         if getattr(self, "_cancellation", None) is not None:
             self._cancellation.cancel()
+
+
+def _format_duration(seconds):
+    if seconds is None:
+        return "calculating"
+    seconds = max(0, int(seconds))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+
+def _result_summary(result):
+    lines = [f"Total time: {_format_duration(result.elapsed_seconds)}"]
+    if result.prompt_tokens or result.completion_tokens:
+        lines.append(
+            f"Tokens: {result.prompt_tokens:,} input + "
+            f"{result.completion_tokens:,} output"
+        )
+    lines.append(
+        f"Provider-reported cost: ${result.cost_usd:.4f}"
+        if result.cost_usd is not None
+        else "Provider-reported cost: unavailable"
+    )
+    return "\n".join(lines)

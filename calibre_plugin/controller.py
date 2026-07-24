@@ -24,16 +24,21 @@ def provider_preset_defaults(preset: str) -> tuple[str, str] | None:
     return PROVIDER_PRESET_DEFAULTS.get(preset)
 
 
-def selected_epub(paths: Iterable[str | Path]) -> tuple[Path | None, str | None]:
+def selected_book(paths: Iterable[str | Path]) -> tuple[Path | None, str | None]:
     items = [Path(path) for path in paths]
     if not items:
         return None, "Select one Calibre book first."
     if len(items) > 1:
         return None, "Please select exactly one book; batch translation is not available yet."
-    epub_path = items[0]
-    if epub_path.suffix.lower() != ".epub":
-        return None, "The selected book does not have an EPUB format."
-    return epub_path, None
+    book_path = items[0]
+    if not book_path.suffix:
+        return None, "The selected book does not have a convertible format."
+    return book_path, None
+
+
+def selected_epub(paths: Iterable[str | Path]) -> tuple[Path | None, str | None]:
+    """Backward-compatible name for callers from older plugin builds."""
+    return selected_book(paths)
 
 
 def provider_from_settings(settings, api_key: str | None) -> ProviderConfig:

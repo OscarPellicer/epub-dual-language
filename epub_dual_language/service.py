@@ -6,7 +6,9 @@ from collections.abc import Callable
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
+from .conversion import CalibreConverter, route_for
 from .epub_processor import translate_epub
 from .epub_validation import output_path_for, validate_epub
 from .models import (
@@ -24,8 +26,13 @@ ClientFactory = Callable[[ProviderConfig], OpenAICompatibleClient]
 
 
 class TranslationService:
-    def __init__(self, client_factory: ClientFactory = client_for_provider) -> None:
+    def __init__(
+        self,
+        client_factory: ClientFactory = client_for_provider,
+        converter: CalibreConverter | None = None,
+    ) -> None:
         self._client_factory = client_factory
+        self._converter = converter or CalibreConverter()
 
     def translate(
         self,
@@ -36,15 +43,27 @@ class TranslationService:
         provider: ProviderConfig | None = None,
         progress_callback: ProgressCallback | None = None,
         cancellation: CancellationToken | None = None,
+        preflight_only: bool = False,
     ) -> TranslationResult:
+        started = time.monotonic()
         input_path = input_path.resolve()
         if not input_path.is_file():
-            raise FileNotFoundError(f"Input EPUB does not exist: {input_path}")
+            raise FileNotFoundError(f"Input book does not exist: {input_path}")
         if output_path is None:
             output_path = output_path_for(input_path, options.target_language)
         output_path = output_path.resolve()
         if input_path == output_path:
-            raise ValueError("The output EPUB must be separate from the original.")
+            raise ValueError("The output book must be separate from the original.")
+
+        route = route_for(input_path, output_path)
+        if route.needs_calibre:
+            # Probe both real conversion legs before constructing a paid API client.
+            if route.input_format != "EPUB":
+                self._converter.validate_pair(input_path, Path("normalized.epub"))
+            if route.output_format != "EPUB":
+                self._converter.validate_pair(Path("bilingual.epub"), output_path)
+        if preflight_only:
+            return TranslationResult(str(output_path), 0, 0)
 
         client = None if options.dry_run else self._make_client(provider)
         cancellation = cancellation or CancellationToken()
@@ -53,7 +72,55 @@ class TranslationService:
             work = Path(work_dir)
             source_copy = work / "source.epub"
             temporary_output = work / "translated.epub"
-            shutil.copy2(input_path, source_copy)
+            if route.input_format == "EPUB":
+                shutil.copy2(input_path, source_copy)
+            else:
+                if progress_callback:
+                    progress_callback(
+                        TranslationProgress(
+                            "converting-input", 0, 0,
+                            f"Converting {route.input_format} to EPUB...",
+                            elapsed_seconds=time.monotonic() - started,
+                        )
+                    )
+                self._converter.convert(input_path, source_copy, cancellation=cancellation)
+
+            def report(progress: TranslationProgress) -> None:
+                if not progress_callback:
+                    return
+                elapsed = time.monotonic() - started
+                remaining = (
+                    elapsed * (progress.total - progress.completed) / progress.completed
+                    if progress.completed and progress.total >= progress.completed
+                    else None
+                )
+                usage = getattr(client, "usage", None)
+                cost = getattr(usage, "cost_usd", None)
+                estimated_cost = (
+                    cost * (progress.total - progress.completed) / progress.completed
+                    if cost is not None and progress.completed
+                    else None
+                )
+                message = progress.message
+                if progress.stage == "prepared" and progress.completed == 0:
+                    message = (
+                        "Processing first batch (may take a few minutes)..."
+                    )
+                progress_callback(
+                    TranslationProgress(
+                        stage=progress.stage,
+                        completed=progress.completed,
+                        total=progress.total,
+                        message=message,
+                        current_chunk=progress.current_chunk,
+                        elapsed_seconds=elapsed,
+                        remaining_seconds=remaining,
+                        prompt_tokens=getattr(usage, "prompt_tokens", 0),
+                        completion_tokens=getattr(usage, "completion_tokens", 0),
+                        cost_usd=cost,
+                        estimated_remaining_cost_usd=estimated_cost,
+                    )
+                )
 
             def translate_batch(texts: list[str], book_context: object) -> list[str]:
                 cancellation.raise_if_cancelled()
@@ -79,19 +146,37 @@ class TranslationService:
                 translation_style=options.translation_style,
                 limit_units=options.limit_units,
                 dry_run=options.dry_run,
-                progress_callback=progress_callback,
+                progress_callback=report,
                 cancellation=cancellation,
             )
             cancellation.raise_if_cancelled()
             validate_epub(temporary_output)
             cancellation.raise_if_cancelled()
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(temporary_output, output_path)
+            if route.output_format == "EPUB":
+                shutil.copy2(temporary_output, output_path)
+            else:
+                if progress_callback:
+                    progress_callback(
+                        TranslationProgress(
+                            "converting-output", 0, 0,
+                            f"Converting bilingual EPUB to {route.output_format}...",
+                            elapsed_seconds=time.monotonic() - started,
+                        )
+                    )
+                self._converter.convert(
+                    temporary_output, output_path, cancellation=cancellation
+                )
 
+        usage = getattr(client, "usage", None)
         return TranslationResult(
             output_path=str(output_path),
             translated_units=count,
             total_units=count,
+            elapsed_seconds=time.monotonic() - started,
+            prompt_tokens=getattr(usage, "prompt_tokens", 0),
+            completion_tokens=getattr(usage, "completion_tokens", 0),
+            cost_usd=getattr(usage, "cost_usd", None),
         )
 
     def _make_client(self, provider: ProviderConfig | None) -> OpenAICompatibleClient:

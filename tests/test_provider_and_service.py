@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import zipfile
 
 import pytest
 
 from calibre_plugin.config import PluginSettings, deserialize_settings, serialize_settings
 from calibre_plugin.controller import options_from_settings, provider_from_settings, selected_epub
+from epub_dual_language.conversion import ConversionRoute, route_for
 from calibre_plugin import plugin_cli_arguments
 from epub_dual_language.diagnostics import sanitize_diagnostics
 from epub_dual_language.epub_validation import output_path_for, validate_epub
@@ -15,6 +17,7 @@ from epub_dual_language.models import (
     ProviderConfig,
     TranslationCancelled,
     TranslationOptions,
+    UsageTotals,
     normalize_base_url,
     resolve_api_key,
 )
@@ -60,6 +63,20 @@ def test_provider_url_normalization_and_presets() -> None:
             model="model",
             extra_headers={"Authorization": "Bearer other-key"},
         )
+
+
+def test_provider_usage_accumulates_tokens_and_optional_cost() -> None:
+    usage = UsageTotals()
+    usage.add({"prompt_tokens": 120, "completion_tokens": 30})
+    assert usage.prompt_tokens == 120
+    assert usage.completion_tokens == 30
+    assert usage.cost_usd is None
+
+    usage.add({"input_tokens": 80, "output_tokens": 20, "cost": 0.0045})
+    usage.add({"prompt_tokens": 1, "completion_tokens": 2, "cost_usd": 0.0005})
+    assert usage.prompt_tokens == 201
+    assert usage.completion_tokens == 52
+    assert usage.cost_usd == pytest.approx(0.005)
 
 
 def test_provider_specific_environment_precedes_generic_and_saved(monkeypatch) -> None:
@@ -143,10 +160,12 @@ def test_service_dry_run_returns_result_and_validates_epub(tmp_path) -> None:
     source = tmp_path / "book.epub"
     output = tmp_path / "book.en.dual.epub"
     make_fixture(source)
+    progress_updates = []
     result = TranslationService().translate(
         source,
         output,
         options=TranslationOptions(source_language=None, target_language="English", dry_run=True),
+        progress_callback=progress_updates.append,
     )
     assert result.output_path == str(output.resolve())
     assert result.translated_units == 2
@@ -154,6 +173,9 @@ def test_service_dry_run_returns_result_and_validates_epub(tmp_path) -> None:
     validate_epub(output)
     with zipfile.ZipFile(output) as archive:
         assert "DRY RUN" in archive.read("OEBPS/chapter.xhtml").decode()
+    first_batch = next(item for item in progress_updates if item.stage == "prepared")
+    assert "Processing first batch" in first_batch.message
+    assert first_batch.message == "Processing first batch (may take a few minutes)..."
 
 
 def test_processor_cancellation_is_cooperative(tmp_path) -> None:
@@ -209,7 +231,63 @@ def test_saved_credentials_are_scoped_to_provider() -> None:
 def test_controller_selection_messages() -> None:
     assert selected_epub([])[1] == "Select one Calibre book first."
     assert "exactly one" in selected_epub(["a.epub", "b.epub"])[1]
-    assert "EPUB" in selected_epub(["book.pdf"])[1]
+    assert selected_epub(["book.pdf"]) == (Path("book.pdf"), None)
+
+
+def test_conversion_route_describes_epub_pivot() -> None:
+    route = route_for(Path("book.docx"), Path("book.azw3"))
+    assert route == ConversionRoute("DOCX", "AZW3")
+    assert route.needs_calibre
+    assert route.stages == (
+        "DOCX -> EPUB (Calibre)",
+        "EPUB -> bilingual EPUB",
+        "EPUB -> AZW3 (Calibre)",
+    )
+    assert route.describe() == "DOCX → EPUB → bilingual EPUB → AZW3"
+
+
+def test_epub_to_epub_route_does_not_need_calibre() -> None:
+    route = route_for(Path("book.epub"), Path("dual.epub"))
+    assert not route.needs_calibre
+    assert route.describe() == "EPUB → bilingual EPUB"
+
+
+def test_service_uses_calibre_around_epub_core(tmp_path) -> None:
+    source = tmp_path / "book.docx"
+    source.write_bytes(b"not a real docx; the fake converter handles it")
+    normalized = tmp_path / "normalized-source.epub"
+    make_fixture(normalized)
+    output = tmp_path / "book.dual.azw3"
+
+    class FakeConverter:
+        def __init__(self):
+            self.validated = []
+            self.converted = []
+
+        def validate_pair(self, input_path, output_path):
+            self.validated.append((Path(input_path).suffix, Path(output_path).suffix))
+
+        def convert(self, input_path, output_path, *, cancellation=None):
+            self.converted.append((Path(input_path).suffix, Path(output_path).suffix))
+            if Path(output_path).suffix == ".epub":
+                shutil.copy2(normalized, output_path)
+            else:
+                Path(output_path).write_bytes(b"fake azw3 with bilingual content")
+
+    converter = FakeConverter()
+    result = TranslationService(converter=converter).translate(
+        source,
+        output,
+        options=TranslationOptions(
+            source_language=None,
+            target_language="Spanish",
+            dry_run=True,
+        ),
+    )
+
+    assert Path(result.output_path).read_bytes().startswith(b"fake azw3")
+    assert converter.validated == [(".docx", ".epub"), (".epub", ".azw3")]
+    assert converter.converted == [(".docx", ".epub"), (".epub", ".azw3")]
 
 
 def test_output_naming_modes() -> None:

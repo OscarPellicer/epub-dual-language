@@ -6,6 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from tqdm import tqdm
 
+from .conversion import CalibreConverter, route_for
 from .models import ProviderConfig, TranslationOptions, TranslationProgress, resolve_api_key
 from .service import TranslationService
 from .epub_validation import output_path_for
@@ -31,9 +32,9 @@ def load_environment() -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="epub-dual-language",
-        description="Create a dual-language EPUB using OpenRouter translations.",
+        description="Create a dual-language ebook using OpenRouter translations.",
     )
-    parser.add_argument("input_epub", type=Path, help="Path to the source EPUB.")
+    parser.add_argument("input_epub", type=Path, help="Path to the source ebook.")
     parser.add_argument(
         "target_language",
         help="Output language to pass to the translation prompt, e.g. English or Spanish.",
@@ -42,7 +43,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--source-language",
         help="Optional source language hint to pass to the prompt.",
     )
-    parser.add_argument("--output", type=Path, help="Output EPUB path.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output ebook path. Its extension selects any format supported by Calibre.",
+    )
+    parser.add_argument(
+        "--calibre-path",
+        type=Path,
+        help="Path to ebook-convert or its containing Calibre directory.",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model name.")
     parser.add_argument(
         "--fallback-model",
@@ -118,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not args.input_epub.exists():
-        parser.error(f"Input EPUB does not exist: {args.input_epub}")
+        parser.error(f"Input book does not exist: {args.input_epub}")
     if args.api_attempts < 1:
         parser.error("--api-attempts must be at least 1.")
     if args.api_timeout < 1:
@@ -127,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--sentences-per-unit must be at least 1.")
 
     output_path = args.output or output_path_for(args.input_epub, args.target_language)
+    try:
+        route = route_for(args.input_epub, output_path)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"Conversion path: {route.describe()}")
     provider = ProviderConfig.openrouter(
         api_key=None,
         model=args.model,
@@ -159,17 +174,39 @@ def main(argv: list[str] | None = None) -> int:
         limit_units=args.limit_units,
         dry_run=args.dry_run,
     )
-    progress_bar = tqdm(total=0, desc="Translating chunks", unit="chunk")
+    progress_bar = tqdm(
+        total=0,
+        desc="Translating chunks",
+        unit="chunk",
+        dynamic_ncols=True,
+    )
 
     def report(progress: TranslationProgress) -> None:
-        if progress.total != progress_bar.total:
+        if progress.total and progress.total != progress_bar.total:
             progress_bar.total = progress.total
             progress_bar.refresh()
-        progress_bar.n = progress.completed
+        if progress.total:
+            progress_bar.n = progress.completed
+        postfix = {
+            "elapsed": _format_duration(progress.elapsed_seconds),
+            "remaining": _format_duration(progress.remaining_seconds),
+        }
+        tokens = progress.prompt_tokens + progress.completion_tokens
+        if tokens:
+            postfix["tokens"] = str(tokens)
+        if progress.cost_usd is not None:
+            postfix["cost"] = f"${progress.cost_usd:.4f}"
+        if progress.estimated_remaining_cost_usd is not None:
+            postfix["cost_left"] = f"~${progress.estimated_remaining_cost_usd:.4f}"
+        progress_bar.set_postfix(postfix, refresh=False)
+        if progress.message:
+            progress_bar.set_description_str(progress.message)
         progress_bar.refresh()
 
     try:
-        result = TranslationService().translate(
+        result = TranslationService(
+            converter=CalibreConverter(args.calibre_path)
+        ).translate(
             args.input_epub,
             output_path,
             options=options,
@@ -182,7 +219,31 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Wrote {result.output_path}")
     print(f"Translated units: {result.translated_units}")
     print(f"Model: {args.model if not args.dry_run else 'dry-run'}")
+    print(f"Total time: {_format_duration(result.elapsed_seconds)}")
+    if result.prompt_tokens or result.completion_tokens:
+        print(
+            f"Tokens: {result.prompt_tokens} input + "
+            f"{result.completion_tokens} output"
+        )
+    print(
+        f"Provider-reported cost: ${result.cost_usd:.4f}"
+        if result.cost_usd is not None
+        else "Provider-reported cost: unavailable"
+    )
     return 0
+
+
+def _format_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "calculating"
+    seconds = max(0, int(seconds))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return (
+        f"{hours:d}:{minutes:02d}:{seconds:02d}"
+        if hours
+        else f"{minutes:02d}:{seconds:02d}"
+    )
 
 
 if __name__ == "__main__":

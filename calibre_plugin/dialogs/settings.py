@@ -14,6 +14,7 @@ from qt.core import (
     QPushButton,
     QSpinBox,
     QThread,
+    QTabWidget,
     QObject,
     QVBoxLayout,
     QWidget,
@@ -142,6 +143,10 @@ class SettingsWidget(QWidget):
         self.output_naming.addItem("Add .<language>.dual suffix", "suffix")
         self.output_naming.addItem("Use translated title suffix", "title")
         self.output_naming.setCurrentIndex(max(0, self.output_naming.findData(self.settings.output_naming)))
+        self.output_format = QComboBox()
+        for fmt in ("EPUB", "AZW3", "MOBI", "PDF", "DOCX", "FB2", "HTMLZ", "TXT"):
+            self.output_format.addItem(fmt)
+        self.output_format.setCurrentText(self.settings.output_format.upper())
         self.retention = QComboBox()
         self.retention.addItems(["Keep last-run diagnostics", "Keep no diagnostics"])
         self.retention.setCurrentIndex(0 if self.settings.diagnostic_retention == "last-run" else 1)
@@ -181,9 +186,11 @@ class SettingsWidget(QWidget):
         provider_grid.addWidget(self.headers, 4, 1, 1, 3)
 
         output_box, output_grid = group("Output")
-        pair(output_grid, 0, "Output", self.output_mode, "Output naming", self.output_naming)
-        output_grid.addWidget(QLabel("Output directory"), 1, 0)
-        output_grid.addWidget(output_row, 1, 1, 1, 3)
+        pair(output_grid, 0, "Output", self.output_mode, "Output format", self.output_format)
+        output_grid.addWidget(QLabel("Output naming"), 1, 0)
+        output_grid.addWidget(self.output_naming, 1, 1)
+        output_grid.addWidget(QLabel("Output directory"), 2, 0)
+        output_grid.addWidget(output_row, 2, 1, 1, 3)
 
         advanced_box, advanced_grid = group("Advanced")
         pair(advanced_grid, 0, "Chunking strategy", self.chunking, "Maximum token estimate", self.max_tokens)
@@ -203,15 +210,29 @@ class SettingsWidget(QWidget):
         help_label.setMaximumWidth(900)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-        layout.addWidget(translation_box)
-        layout.addWidget(provider_box)
-        layout.addWidget(output_box)
-        layout.addWidget(advanced_box)
+        layout.setSpacing(6)
+        tabs = QTabWidget()
+        translation_page = QWidget()
+        translation_layout = QVBoxLayout(translation_page)
+        translation_layout.addWidget(translation_box)
+        translation_layout.addWidget(output_box)
+        translation_layout.addStretch(1)
+        provider_page = QWidget()
+        provider_layout = QVBoxLayout(provider_page)
+        provider_layout.addWidget(provider_box)
+        provider_layout.addStretch(1)
+        advanced_page = QWidget()
+        advanced_layout = QVBoxLayout(advanced_page)
+        advanced_layout.addWidget(advanced_box)
+        advanced_layout.addStretch(1)
+        tabs.addTab(translation_page, "Translation & output")
+        tabs.addTab(provider_page, "Provider")
+        tabs.addTab(advanced_page, "Advanced")
+        layout.addWidget(tabs)
         layout.addWidget(self.credential_status)
         layout.addWidget(help_label)
         layout.addWidget(self.test_button)
-        self.setMinimumWidth(760)
+        self.setMinimumWidth(720)
         self._active_provider = self.provider.currentData()
         self._apply_provider_profile(self._active_provider)
         self._update_credential_status()
@@ -273,6 +294,7 @@ class SettingsWidget(QWidget):
             output_mode=self.output_mode.currentData(),
             output_directory=self.output_directory.text().strip(),
             output_naming=self.output_naming.currentData(),
+            output_format=self.output_format.currentText(),
             diagnostic_retention="last-run" if self.retention.currentIndex() == 0 else "none",
         )
 
