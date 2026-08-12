@@ -16,6 +16,7 @@ except ImportError:  # See calibre_plugin/build.py.
 PROVIDER_PRESET_DEFAULTS = {
     "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1"),
     "openai": ("OpenAI", "https://api.openai.com/v1"),
+    "ollama": ("Ollama", "http://localhost:11434/v1"),
 }
 
 
@@ -58,6 +59,13 @@ def provider_from_settings(settings, api_key: str | None) -> ProviderConfig:
     )
     if settings.provider_preset == "openai":
         return ProviderConfig.openai(**common)
+    if settings.provider_preset == "ollama":
+        return ProviderConfig.custom(
+            display_name="Ollama",
+            base_url="http://localhost:11434/v1",
+            requires_api_key=False,
+            **common,
+        )
     if settings.provider_preset == "custom":
         return ProviderConfig.custom(
             display_name=settings.provider_name,
@@ -92,6 +100,7 @@ def options_from_settings(settings, *, dry_run: bool = False, limit_units: int |
         translator_notes=settings.translator_notes,
         chunking_strategy=settings.chunking_strategy,
         max_tokens=settings.max_tokens,
+        max_concurrency=settings.max_concurrency,
         limit_units=limit_units,
         dry_run=dry_run,
     )

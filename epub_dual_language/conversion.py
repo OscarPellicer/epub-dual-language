@@ -33,7 +33,10 @@ class ConversionRoute:
         return tuple(stages)
 
     def describe(self) -> str:
-        return " → ".join(
+        # Keep CLI status output encodable by legacy Windows consoles (for
+        # example cp1252).  A Unicode arrow can otherwise abort the command
+        # before conversion or translation begins.
+        return " -> ".join(
             [self.input_format]
             + ([] if self.input_format == "EPUB" else ["EPUB"])
             + ["bilingual EPUB"]

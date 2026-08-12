@@ -16,6 +16,9 @@ class PluginSettings:
     api_key: str = ""
     api_key_provider: str = "openrouter"
     saved_keys: dict[str, str] = field(default_factory=dict)
+    provider_models: dict[str, str] = field(default_factory=dict)
+    provider_fallback_models: dict[str, str] = field(default_factory=dict)
+    provider_prices: dict[str, dict[str, float]] = field(default_factory=dict)
     extra_headers: str = ""
     model: str = "google/gemini-3-flash-preview"
     fallback_model: str = ""
@@ -29,6 +32,9 @@ class PluginSettings:
     output_format: str = "EPUB"
     chunking_strategy: str = "tokens"
     max_tokens: int = 4000
+    max_concurrency: int = 3
+    input_price_per_million: float = 0.5
+    output_price_per_million: float = 3.0
     retries: int = 3
     timeout_seconds: int = 120
     diagnostic_retention: str = "last-run"
@@ -45,6 +51,30 @@ def settings_from_dict(values: MutableMapping[str, Any] | None) -> PluginSetting
     had_saved_keys = "saved_keys" in values
     if not isinstance(cleaned.get("saved_keys"), dict):
         cleaned["saved_keys"] = {}
+    for name in ("provider_models", "provider_fallback_models", "provider_prices"):
+        if not isinstance(cleaned.get(name), dict):
+            cleaned[name] = {}
+    cleaned["provider_models"] = {
+        str(key): str(value)
+        for key, value in cleaned["provider_models"].items()
+        if isinstance(value, str)
+    }
+    cleaned["provider_fallback_models"] = {
+        str(key): str(value)
+        for key, value in cleaned["provider_fallback_models"].items()
+        if isinstance(value, str)
+    }
+    valid_prices = {}
+    for key, value in cleaned["provider_prices"].items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            input_price = max(0.0, float(value.get("input", 0)))
+            output_price = max(0.0, float(value.get("output", 0)))
+        except (TypeError, ValueError):
+            continue
+        valid_prices[str(key)] = {"input": input_price, "output": output_price}
+    cleaned["provider_prices"] = valid_prices
     legacy_key = cleaned.get("api_key")
     owner = cleaned.get("api_key_provider", "openrouter")
     if not had_saved_keys and legacy_key and owner not in cleaned["saved_keys"]:

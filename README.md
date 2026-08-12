@@ -133,6 +133,7 @@ epub-dual-language INPUT_EPUB TARGET_LANGUAGE \
   --api-timeout 120 \
   --chunking tokens \
   --max-tokens 4000 \
+  --max-concurrency 3 \
   --layout paragraph \
   --sentences-per-unit 5 \
   --translation-style italic-muted \
@@ -148,6 +149,7 @@ Important options:
 - `--api-attempts`: attempts for temporary connection, timeout, HTTP 408/429, or HTTP 5xx failures. Default: `3`.
 - `--api-timeout`: timeout in seconds for each API request. Default: `120`.
 - `--max-tokens`: estimated input budget for each initial translation batch. Default: `4000`.
+- `--max-concurrency`: maximum model requests sent in parallel. Default: `3`; use `1` for sequential requests if a provider rate-limits the run.
 - `--chunking`: `tokens` or `chapters`. Default: `tokens`.
 - `--layout`: `paragraph` or `sentence`. Default: `paragraph`.
 - `--sentences-per-unit`: with `--layout paragraph`, splits long paragraphs into groups of N consecutive sentences and interleaves each original group with its translation. Default: `5`.
@@ -155,6 +157,48 @@ Important options:
 - `--translator-notes` / `--no-translator-notes`: permits rare, short translator notes. Default: enabled.
 - `--limit-units`: translates only the first N extracted units.
 - `--dry-run`: creates a sample EPUB without calling OpenRouter.
+
+## Model choice and approximate book cost
+
+`google/gemini-3-flash-preview` remains the quality-oriented default. The much cheaper
+`openai/gpt-5.6-luna` is a strong economy option: local matched-passage tests across
+seven German and French literary EPUBs found broadly comparable quality, but neither
+model won every passage. Luna was often smoother, while Gemini was more precise on
+several idioms and ambiguous constructions.
+
+The Calibre run dialog searches OpenRouter's live text-model catalog as you type a
+model ID and fills its current input/output prices automatically. The model and prices
+remain editable, including when the catalog is unavailable. Pricing returned by the
+catalog is per token and is displayed as US dollars per million tokens.
+
+Before an EPUB translation starts, the dialog performs a local, zero-cost analysis and
+shows:
+
+- translation-unit count;
+- minimum, median, 90th-percentile, and maximum estimated tokens per unit;
+- estimated API request count and parallel request waves;
+- estimated input and output tokens; and
+- estimated total cost using the editable prices.
+
+The estimate assumes translated output is approximately the same token length as the
+source and adds 300 input tokens of prompt/JSON overhead per request. Actual billing
+can differ because languages have different token densities, models vary their output,
+retries add requests, and provider prices can change. The OpenRouter response remains
+the authoritative source for actual usage and cost.
+
+Representative whole-book estimates from the local test library, using the current
+defaults and catalog prices at the time of testing:
+
+| Book | Units | Gemini estimate | Luna estimate |
+|---|---:|---:|---:|
+| *Die Verwandlung* | 179 | $0.079 | $0.016 |
+| *L'Etranger* | 504 | $0.154 | $0.031 |
+| *Trotzdem Ja zum Leben sagen* | 1,139 | $0.251 | $0.050 |
+| *Momo* | 2,194 | $0.300 | $0.060 |
+| *Madame Bovary* | 3,246 | $0.552 | $0.110 |
+
+These are planning estimates, not spending guarantees. Check the values shown in the
+run dialog immediately before starting a whole-book translation.
 
 ## Metadata
 
@@ -192,6 +236,10 @@ The OPF unique identifier is also replaced with a new deterministic dual-edition
 ## Chunking
 
 `--chunking tokens` is the default. It walks the EPUB in reading order and packs paragraphs or sentences into model requests until the estimated `--max-tokens` budget is reached. Small samples can therefore fit into a single API call even if they cross EPUB file boundaries.
+
+Up to three chunks are translated concurrently by default. Results are retained in
+reading order even when requests finish out of order. Set `--max-concurrency 1` for
+sequential requests, or lower concurrency if a provider returns rate-limit errors.
 
 `--chunking chapters` sends one EPUB spine document at a time. Many EPUBs store chapters as separate XHTML files, so this often approximates chapter-by-chapter translation. It is simple, but very long chapters can create large requests.
 
@@ -297,8 +345,19 @@ The repository also contains a focused Calibre InterfaceAction plugin. It create
 separate dual-language book from one selected Calibre book and uses the same conversion
 pipeline, EPUB processor, and provider client as the CLI. The original book is never
 modified. The run dialog offers the formats stored for the selected book, output
-formats exposed by Calibre, and a visible conversion route. Batch translation remains
-out of scope.
+formats exposed by Calibre, and a visible conversion route. For EPUB inputs it also
+shows the detected translation-unit count, token-size distribution, estimated request
+count, and an editable cost estimate before starting. OpenRouter users get a searchable
+model list with catalog prices filled automatically when available; the model and price
+fields remain editable if the catalog cannot be reached. The common estimate stays
+compact, while token/pricing details and advanced translation controls are genuinely
+collapsible. Batch translation remains out of scope.
+
+Paragraph detection is semantic rather than tied to one book or Calibre class name.
+The EPUB processor translates standard paragraph/list/heading/table elements and
+text-bearing leaf `div` blocks, while excluding structural wrapper `div` elements that
+would duplicate their descendants. This behavior was checked against every EPUB in the
+repository's launch configuration.
 
 ### Plugin installation and updating
 
@@ -339,8 +398,29 @@ Current actions, and restart Calibre if requested.
 OpenRouter is the default/easiest setup. An OpenRouter key belongs to OpenRouter and is
 used with `https://openrouter.ai/api/v1`. An OpenAI key belongs to OpenAI and is used
 with `https://api.openai.com/v1`. A custom OpenAI-compatible endpoint requires
-credentials from that service. Keys are not interchangeable unless the service
-explicitly says so.
+credentials only when that service requires them. Keys are not interchangeable unless
+the service explicitly says so.
+
+The settings screen provides four isolated provider presets:
+
+| Preset | Default endpoint | Initial model | Credentials |
+|---|---|---|---|
+| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-3-flash-preview` | OpenRouter key required |
+| OpenAI | `https://api.openai.com/v1` | `gpt-5-mini` | OpenAI key required |
+| Ollama (local) | `http://localhost:11434/v1` | `qwen3:8b` | Not required |
+| Custom | User supplied | User supplied | Optional, depending on service |
+
+Install and start Ollama separately, then pull the initial local model with
+`ollama pull qwen3:8b`, or enter any other locally installed chat model. Ollama uses its
+documented OpenAI-compatible `/v1/chat/completions` interface. Local inference has a
+displayed API cost of zero, though electricity and hardware costs are naturally not
+included.
+
+Saved credentials, primary models, fallback models, and price estimates are scoped to
+their provider preset. Switching providers does not carry an OpenRouter model or key
+into OpenAI, Ollama, or a custom endpoint. OpenRouter model-catalog access is optional,
+cached for 30 minutes, limited to a short timeout, and never attempted for the other
+presets. If it fails, the model field remains editable and translation is unaffected.
 
 The CLI preserves `OPENROUTER_API_KEY`. The plugin also supports, in precedence order,
 the selected provider's environment variable (`OPENROUTER_API_KEY` or
@@ -365,6 +445,8 @@ OpenRouter and OpenAI use their documented base URLs. A custom service needs its
 display name, base URL, model, credentials, and optional non-authorization headers.
 The transport appends `/chat/completions` exactly once and does not require a `/models`
 endpoint. HTTPS certificate verification remains enabled.
+For unauthenticated Ollama/custom endpoints, no `Authorization` header is sent. When a
+custom endpoint key is configured, it is sent as a bearer token.
 
 ### Building and debugging
 

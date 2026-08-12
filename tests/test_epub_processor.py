@@ -32,6 +32,25 @@ def test_extract_units_includes_headings_and_paragraph_divs() -> None:
     ]
 
 
+def test_extract_units_includes_leaf_divs_with_generated_classes() -> None:
+    soup = BeautifulSoup(
+        """
+        <html><body>
+          <div class="calibre14"><span>First generated paragraph.</span></div>
+          <div class="calibre15"><span>Second generated paragraph.</span></div>
+        </body></html>
+        """,
+        "xml",
+    )
+
+    units = _extract_units("chapter", soup, "paragraph", None, 0)
+
+    assert [unit.text for unit, _tag in units] == [
+        "<span>First generated paragraph.</span>",
+        "<span>Second generated paragraph.</span>",
+    ]
+
+
 def test_extract_units_treats_table_as_one_fragment() -> None:
     soup = BeautifulSoup(
         """

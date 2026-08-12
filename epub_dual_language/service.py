@@ -104,7 +104,8 @@ class TranslationService:
                 message = progress.message
                 if progress.stage == "prepared" and progress.completed == 0:
                     message = (
-                        "Processing first batch (may take a few minutes)..."
+                        f"{progress.message} Processing first batch "
+                        "(may take a few minutes)..."
                     )
                 progress_callback(
                     TranslationProgress(
@@ -141,6 +142,7 @@ class TranslationService:
                 target_language=options.target_language,
                 chunking_strategy=options.chunking_strategy,
                 max_tokens=options.max_tokens,
+                max_concurrency=options.max_concurrency,
                 layout=options.layout,
                 sentences_per_unit=options.sentences_per_unit,
                 translation_style=options.translation_style,
@@ -182,7 +184,7 @@ class TranslationService:
     def _make_client(self, provider: ProviderConfig | None) -> OpenAICompatibleClient:
         if provider is None:
             raise ValueError("A provider configuration is required outside dry-run mode.")
-        if not provider.api_key:
+        if provider.requires_api_key and not provider.api_key:
             raise ValueError(
                 f"{provider.display_name} credentials are missing. "
                 "Use that provider's API key or its documented environment variable."

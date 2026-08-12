@@ -61,7 +61,7 @@ class _ConnectionWorker(QObject):
                 base_provider,
                 saved_key=saved_key_for_settings(self.settings),
             )
-            if not key:
+            if base_provider.requires_api_key and not key:
                 raise ValueError(
                     f"{base_provider.display_name} credentials are not configured."
                 )
@@ -81,18 +81,37 @@ class SettingsWidget(QWidget):
         super().__init__(parent)
         self.settings = load_settings(PREFS)
         self._saved_keys = dict(self.settings.saved_keys)
+        self._provider_models = dict(self.settings.provider_models)
+        self._provider_fallback_models = dict(self.settings.provider_fallback_models)
+        self._provider_prices = dict(self.settings.provider_prices)
+        self._provider_models.setdefault(self.settings.provider_preset, self.settings.model)
+        self._provider_fallback_models.setdefault(
+            self.settings.provider_preset, self.settings.fallback_model
+        )
+        self._provider_prices.setdefault(
+            self.settings.provider_preset,
+            {
+                "input": self.settings.input_price_per_million,
+                "output": self.settings.output_price_per_million,
+            },
+        )
         if self.settings.api_key and self.settings.api_key_provider not in self._saved_keys:
             self._saved_keys[self.settings.api_key_provider] = self.settings.api_key
         self._provider_profiles = {
-            "custom": (self.settings.provider_name, self.settings.base_url),
+            "custom": (
+                (self.settings.provider_name, self.settings.base_url)
+                if self.settings.provider_preset == "custom"
+                else ("Custom service", "http://localhost:8000/v1")
+            ),
         }
-        for preset in ("openrouter", "openai"):
+        for preset in ("openrouter", "openai", "ollama"):
             self._provider_profiles[preset] = provider_preset_defaults(preset)
         self.source = QLineEdit(self.settings.source_language)
         self.target = QLineEdit(self.settings.target_language)
         self.provider = QComboBox()
         self.provider.addItem("OpenRouter", "openrouter")
         self.provider.addItem("OpenAI", "openai")
+        self.provider.addItem("Ollama (local)", "ollama")
         self.provider.addItem("Custom OpenAI-compatible service", "custom")
         self.provider.setCurrentIndex(max(0, self.provider.findData(self.settings.provider_preset)))
         self.provider_name = QLineEdit(self.settings.provider_name)
@@ -121,6 +140,9 @@ class SettingsWidget(QWidget):
         self.max_tokens = QSpinBox()
         self.max_tokens.setRange(1, 1000000)
         self.max_tokens.setValue(self.settings.max_tokens)
+        self.concurrency = QSpinBox()
+        self.concurrency.setRange(1, 16)
+        self.concurrency.setValue(self.settings.max_concurrency)
         self.retries = QSpinBox()
         self.retries.setRange(1, 20)
         self.retries.setValue(self.settings.retries)
@@ -195,13 +217,13 @@ class SettingsWidget(QWidget):
         advanced_box, advanced_grid = group("Advanced")
         pair(advanced_grid, 0, "Chunking strategy", self.chunking, "Maximum token estimate", self.max_tokens)
         pair(advanced_grid, 1, "Retries", self.retries, "Timeout (seconds)", self.timeout)
-        advanced_grid.addWidget(QLabel("Diagnostic retention"), 2, 0)
-        advanced_grid.addWidget(self.retention, 2, 1)
+        pair(advanced_grid, 2, "Parallel requests", self.concurrency, "Diagnostic retention", self.retention)
 
         help_label = QLabel(
             "Credentials come from the selected service: an OpenRouter key is for "
             "OpenRouter, an OpenAI key is for OpenAI, and custom endpoints require "
-            "credentials from that service. Keys are not assumed interchangeable. "
+            "credentials from that service. Local Ollama does not require a key. "
+            "Keys are not assumed interchangeable. "
             "Environment variables override this saved key. A saved key is plain text "
             "in Calibre's local plugin configuration."
         )
@@ -239,12 +261,28 @@ class SettingsWidget(QWidget):
 
     def _provider_changed(self):
         self._saved_keys[self._active_provider] = self.api_key.text()
+        self._provider_models[self._active_provider] = self.model.text().strip()
+        self._provider_fallback_models[self._active_provider] = self.fallback.text().strip()
         self._provider_profiles[self._active_provider] = (
             self.provider_name.text(),
             self.base_url.text(),
         )
         self._active_provider = self.provider.currentData()
         self.api_key.setText(self._saved_keys.get(self._active_provider, ""))
+        default_models = {
+            "openrouter": "google/gemini-3-flash-preview",
+            "openai": "gpt-5-mini",
+            "ollama": "qwen3:8b",
+            "custom": "",
+        }
+        self.model.setText(
+            self._provider_models.get(
+                self._active_provider, default_models[self._active_provider]
+            )
+        )
+        self.fallback.setText(
+            self._provider_fallback_models.get(self._active_provider, "")
+        )
         self._apply_provider_profile(self._active_provider)
         self._update_credential_status()
 
@@ -259,11 +297,28 @@ class SettingsWidget(QWidget):
         self.base_url.setReadOnly(not is_custom)
 
     def _update_credential_status(self):
-        source = credential_source_for_settings(self.values())
+        if self.provider.currentData() == "ollama":
+            self.credential_status.setText(
+                "Active credential: not required for local Ollama"
+            )
+            return
+        try:
+            current_settings = self.values()
+            source = credential_source_for_settings(current_settings)
+            provider = provider_from_settings(current_settings, None)
+        except (TypeError, ValueError):
+            self.credential_status.setText(
+                "Provider configuration incomplete: enter a valid model and endpoint."
+            )
+            return
         if source.startswith("environment:"):
             self.credential_status.setText(f"Active credential: {source} (value hidden)")
         elif source == "saved plugin configuration":
             self.credential_status.setText("Active credential: saved plugin key (plaintext storage)")
+        elif not provider.requires_api_key:
+            self.credential_status.setText(
+                "Active credential: none (provider permits unauthenticated access)"
+            )
         else:
             self.credential_status.setText("Active credential: not configured")
 
@@ -271,6 +326,17 @@ class SettingsWidget(QWidget):
         current_provider = self.provider.currentData()
         saved_keys = dict(self._saved_keys)
         saved_keys[current_provider] = self.api_key.text()
+        provider_models = dict(self._provider_models)
+        provider_models[current_provider] = self.model.text().strip()
+        provider_fallback_models = dict(self._provider_fallback_models)
+        provider_fallback_models[current_provider] = self.fallback.text().strip()
+        default_prices = {
+            "openrouter": {"input": 0.5, "output": 3.0},
+            "openai": {"input": 0.25, "output": 2.0},
+            "ollama": {"input": 0.0, "output": 0.0},
+            "custom": {"input": 0.0, "output": 0.0},
+        }
+        prices = self._provider_prices.get(current_provider, default_prices[current_provider])
         return PluginSettings(
             source_language=self.source.text().strip(),
             target_language=self.target.text().strip(),
@@ -280,9 +346,15 @@ class SettingsWidget(QWidget):
             api_key=self.api_key.text(),
             api_key_provider=current_provider,
             saved_keys=saved_keys,
+            provider_models=provider_models,
+            provider_fallback_models=provider_fallback_models,
+            provider_prices=dict(self._provider_prices),
             extra_headers=self.headers.toPlainText(),
             chunking_strategy=self.chunking.currentText(),
             max_tokens=self.max_tokens.value(),
+            max_concurrency=self.concurrency.value(),
+            input_price_per_million=float(prices.get("input", 0)),
+            output_price_per_million=float(prices.get("output", 0)),
             model=self.model.text().strip(),
             fallback_model=self.fallback.text().strip(),
             layout=self.layout_choice.currentText(),

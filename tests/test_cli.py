@@ -8,6 +8,7 @@ def test_parser_defaults_match_launch_configuration() -> None:
 
     assert args.chunking == "tokens"
     assert args.max_tokens == 4000
+    assert args.max_concurrency == 3
     assert args.layout == "paragraph"
     assert args.sentences_per_unit == 5
     assert args.translation_style == "italic-muted"

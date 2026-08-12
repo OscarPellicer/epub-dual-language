@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html.entities
 from pathlib import Path
 import posixpath
@@ -31,7 +32,6 @@ TRANSLATABLE_TAGS = {
     "table",
 }
 OPTIONAL_TRANSLATABLE_TAGS = {"div"}
-OPTIONAL_TRANSLATABLE_CLASSES = {"paragraph"}
 STYLE_BLOCK = """
 .dual-translation {
   margin-top: -0.25em;
@@ -70,6 +70,7 @@ def translate_epub(
     target_language: str,
     chunking_strategy: str = "tokens",
     max_tokens: int = 1800,
+    max_concurrency: int = 3,
     layout: str = "paragraph",
     sentences_per_unit: int | None = None,
     translation_style: str = "italic",
@@ -123,16 +124,68 @@ def translate_epub(
 
     total_chunks = len(chunks)
     if progress_callback:
-        progress_callback(TranslationProgress("prepared", 0, total_chunks))
-    for chunk_number, chunk in enumerate(chunks, start=1):
+        progress_callback(
+            TranslationProgress(
+                "prepared",
+                0,
+                total_chunks,
+                message=(
+                    f"Prepared {len(units):,} translation units in "
+                    f"{total_chunks:,} {'chunk' if total_chunks == 1 else 'chunks'}."
+                ),
+            )
+        )
+    def translate_chunk(chunk_number, chunk):
         if cancellation:
             cancellation.raise_if_cancelled()
         texts = [unit.text for unit in chunk.units]
-        translations = (
-            [f"[DRY RUN {chunk_number}.{index}] {text}" for index, text in enumerate(texts, 1)]
-            if dry_run
-            else translate_batch(texts, book_context)
-        )
+        if dry_run:
+            translations = [
+                f"[DRY RUN {chunk_number}.{index}] {text}"
+                for index, text in enumerate(texts, 1)
+            ]
+        else:
+            translations = translate_batch(texts, book_context)
+        return translations
+
+    completed_chunks = 0
+    chunk_translations = {}
+    if not dry_run and total_chunks > 1 and max_concurrency > 1:
+        worker_count = min(max_concurrency, total_chunks)
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = {
+                executor.submit(translate_chunk, number, chunk): number
+                for number, chunk in enumerate(chunks, start=1)
+            }
+            for future in as_completed(futures):
+                chunk_number = futures[future]
+                chunk_translations[chunk_number] = future.result()
+                completed_chunks += 1
+                if progress_callback:
+                    progress_callback(
+                        TranslationProgress(
+                            "translating",
+                            completed_chunks,
+                            total_chunks,
+                            message=f"Completed {completed_chunks} of {total_chunks} chunks",
+                            current_chunk=chunk_number,
+                        )
+                    )
+    else:
+        for chunk_number, chunk in enumerate(chunks, start=1):
+            chunk_translations[chunk_number] = translate_chunk(chunk_number, chunk)
+            completed_chunks += 1
+            if progress_callback:
+                progress_callback(
+                    TranslationProgress(
+                        "translating", completed_chunks, total_chunks,
+                        message=f"Completed chunk {chunk_number} of {total_chunks}",
+                        current_chunk=chunk_number,
+                    )
+                )
+
+    for chunk_number, chunk in enumerate(chunks, start=1):
+        translations = chunk_translations[chunk_number]
         for unit, translation in zip(chunk.units, translations, strict=True):
             tag = unit_index[(unit.item_id, unit.unit_id)]
             if layout == "sentence":
@@ -146,16 +199,6 @@ def translate_epub(
                     paragraph_translations[tag_key] = (tag, [])
                 paragraph_translations[tag_key][1].append((unit.text, translation))
             translated_count += 1
-        if progress_callback:
-            progress_callback(
-                TranslationProgress(
-                    "translating",
-                    chunk_number,
-                    total_chunks,
-                    message=f"Completed chunk {chunk_number} of {total_chunks}",
-                    current_chunk=chunk_number,
-                )
-            )
 
     for tag, pairs in paragraph_translations.values():
         _insert_paragraph_translations(tag, pairs, translation_style)
@@ -402,11 +445,10 @@ def _is_translatable_tag(tag: Tag) -> bool:
         return True
     if tag.name not in OPTIONAL_TRANSLATABLE_TAGS:
         return False
-    classes = tag.get("class", [])
-    if isinstance(classes, str):
-        classes = classes.split()
-    if not OPTIONAL_TRANSLATABLE_CLASSES.intersection(classes):
-        return False
+    # EPUB generators use many arbitrary class names for paragraphs (for
+    # example Calibre's ``calibre14``/``calibre15``). Treat a leaf block div
+    # as prose regardless of its class, while rejecting structural wrapper
+    # divs that contain another candidate block.
     return not tag.find(TRANSLATABLE_TAGS | OPTIONAL_TRANSLATABLE_TAGS)
 
 

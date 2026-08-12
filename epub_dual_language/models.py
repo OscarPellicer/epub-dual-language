@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 import time
-from threading import Event
+from threading import Event, Lock
 from typing import Mapping
 from urllib.parse import urlsplit, urlunsplit
 
@@ -47,6 +47,7 @@ class ProviderConfig:
     timeout_seconds: int = 120
     retries: int = 3
     api_key_env_var: str = GENERIC_API_KEY_ENV
+    requires_api_key: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_url", normalize_base_url(self.base_url))
@@ -131,6 +132,7 @@ class ProviderConfig:
         extra_headers: Mapping[str, str] | None = None,
         timeout_seconds: int = 120,
         retries: int = 3,
+        requires_api_key: bool = False,
     ) -> "ProviderConfig":
         return cls(
             display_name=display_name,
@@ -141,6 +143,7 @@ class ProviderConfig:
             extra_headers=extra_headers or {},
             timeout_seconds=timeout_seconds,
             retries=retries,
+            requires_api_key=requires_api_key,
         )
 
 
@@ -172,6 +175,7 @@ class TranslationOptions:
     translator_notes: bool = True
     chunking_strategy: str = "tokens"
     max_tokens: int = 4000
+    max_concurrency: int = 3
     limit_units: int | None = None
     dry_run: bool = False
 
@@ -192,6 +196,8 @@ class TranslationOptions:
             raise ValueError("Sentences per unit must be at least 1.")
         if self.max_tokens < 1:
             raise ValueError("Maximum token estimate must be at least 1.")
+        if self.max_concurrency < 1:
+            raise ValueError("Maximum concurrency must be at least 1.")
         if self.limit_units is not None and self.limit_units < 1:
             raise ValueError("Sample limit must be at least 1.")
 
@@ -231,14 +237,15 @@ class UsageTotals:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cost_usd: float | None = None
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def add(self, usage: Mapping[str, object] | None) -> None:
         if not usage:
             return
-        self.prompt_tokens += _nonnegative_int(
+        prompt_tokens = _nonnegative_int(
             usage.get("prompt_tokens", usage.get("input_tokens", 0))
         )
-        self.completion_tokens += _nonnegative_int(
+        completion_tokens = _nonnegative_int(
             usage.get("completion_tokens", usage.get("output_tokens", 0))
         )
         reported_cost = usage.get("cost")
@@ -248,8 +255,11 @@ class UsageTotals:
             cost = float(reported_cost) if reported_cost is not None else None
         except (TypeError, ValueError):
             cost = None
-        if cost is not None and cost >= 0:
-            self.cost_usd = (self.cost_usd or 0.0) + cost
+        with self._lock:
+            self.prompt_tokens += prompt_tokens
+            self.completion_tokens += completion_tokens
+            if cost is not None and cost >= 0:
+                self.cost_usd = (self.cost_usd or 0.0) + cost
 
 
 def _nonnegative_int(value: object) -> int:

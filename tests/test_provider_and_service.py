@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import threading
 import zipfile
 
 import pytest
@@ -12,6 +13,9 @@ from epub_dual_language.conversion import ConversionRoute, route_for
 from calibre_plugin import plugin_cli_arguments
 from epub_dual_language.diagnostics import sanitize_diagnostics
 from epub_dual_language.epub_validation import output_path_for, validate_epub
+from epub_dual_language.epub_processor import translate_epub
+from epub_dual_language.analysis import analyze_epub
+from epub_dual_language import model_catalog
 from epub_dual_language.models import (
     CancellationToken,
     ProviderConfig,
@@ -121,6 +125,32 @@ def test_openai_compatible_client_appends_chat_endpoint_once() -> None:
     assert calls[0][1]["allow_redirects"] is False
 
 
+def test_unauthenticated_custom_provider_omits_authorization_header() -> None:
+    captured = {}
+
+    class Response:
+        status_code = 200
+        ok = True
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    def post(_url, **kwargs):
+        captured.update(kwargs)
+        return Response()
+
+    provider = ProviderConfig.custom(
+        display_name="Local",
+        base_url="http://localhost:11434/v1",
+        api_key=None,
+        model="local-model",
+    )
+    client_for_provider(provider, http_post=post).test_connection()
+
+    assert "Authorization" not in captured["headers"]
+
+
 def test_provider_errors_do_not_echo_private_response_text() -> None:
     class Response:
         status_code = 500
@@ -174,8 +204,82 @@ def test_service_dry_run_returns_result_and_validates_epub(tmp_path) -> None:
     with zipfile.ZipFile(output) as archive:
         assert "DRY RUN" in archive.read("OEBPS/chapter.xhtml").decode()
     first_batch = next(item for item in progress_updates if item.stage == "prepared")
+    assert "Prepared 2 translation units in 1 chunk." in first_batch.message
     assert "Processing first batch" in first_batch.message
-    assert first_batch.message == "Processing first batch (may take a few minutes)..."
+
+
+def test_processor_translates_chunks_concurrently_and_preserves_order(tmp_path) -> None:
+    source = tmp_path / "book.epub"
+    output = tmp_path / "parallel.epub"
+    make_fixture(source)
+    rendezvous = threading.Barrier(2, timeout=2)
+    thread_ids = set()
+
+    def translate_batch(texts, _context):
+        thread_ids.add(threading.get_ident())
+        rendezvous.wait()
+        return [f"Translated: {text}" for text in texts]
+
+    count = translate_epub(
+        source,
+        output,
+        translate_batch,
+        target_language="English",
+        max_tokens=1,
+        max_concurrency=2,
+    )
+
+    assert count == 2
+    assert len(thread_ids) == 2
+    with zipfile.ZipFile(output) as archive:
+        chapter = archive.read("OEBPS/chapter.xhtml").decode()
+    assert chapter.index("Translated: Title") < chapter.index("Translated: One short paragraph.")
+
+
+def test_book_analysis_reports_units_distribution_requests_and_cost(tmp_path) -> None:
+    source = tmp_path / "book.epub"
+    make_fixture(source)
+
+    analysis = analyze_epub(source, max_tokens=1)
+
+    assert analysis.unit_count == 2
+    assert analysis.request_count == 2
+    assert analysis.minimum_tokens <= analysis.median_tokens <= analysis.maximum_tokens
+    assert analysis.estimated_input_tokens > analysis.source_tokens
+    assert analysis.estimated_cost(0.5, 3.0) > 0
+
+
+def test_openrouter_catalog_converts_per_token_prices_to_per_million(monkeypatch) -> None:
+    payload = b'{"data":[{"id":"vendor/model","name":"Model","pricing":{"prompt":"0.0000005","completion":"0.000003"}}]}'
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return payload
+
+    monkeypatch.setattr(model_catalog, "_CACHE", None)
+    monkeypatch.setattr(model_catalog, "urlopen", lambda *_args, **_kwargs: Response())
+
+    entries = model_catalog.fetch_openrouter_models()
+
+    assert entries[0].id == "vendor/model"
+    assert entries[0].input_price_per_million == pytest.approx(0.5)
+    assert entries[0].output_price_per_million == pytest.approx(3.0)
+
+
+def test_openrouter_catalog_uses_stale_cache_when_refresh_fails(monkeypatch) -> None:
+    cached = model_catalog.ModelCatalogEntry("vendor/model", "Model", 0.5, 3.0)
+    monkeypatch.setattr(model_catalog, "_CACHE", (0.0, [cached]))
+    monkeypatch.setattr(
+        model_catalog, "urlopen", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("offline"))
+    )
+
+    assert model_catalog.fetch_openrouter_models() == [cached]
 
 
 def test_processor_cancellation_is_cooperative(tmp_path) -> None:
@@ -204,6 +308,23 @@ def test_plugin_configuration_is_serializable_without_qt() -> None:
     assert restored == settings
     assert options_from_settings(settings, dry_run=True).dry_run
     assert provider_from_settings(settings, "run-key").display_name == "Local"
+
+
+def test_ollama_preset_uses_local_endpoint_without_user_credentials() -> None:
+    settings = PluginSettings(
+        provider_preset="ollama",
+        provider_name="Ollama",
+        base_url="http://localhost:11434/v1",
+        model="qwen3:8b",
+    )
+
+    provider = provider_from_settings(settings, None)
+
+    assert provider.display_name == "Ollama"
+    assert provider.base_url == "http://localhost:11434/v1"
+    assert provider.api_key is None
+    assert provider.requires_api_key is False
+    assert provider.model == "qwen3:8b"
 
 
 def test_plugin_cli_arguments_remove_calibre_program_name() -> None:
@@ -243,13 +364,13 @@ def test_conversion_route_describes_epub_pivot() -> None:
         "EPUB -> bilingual EPUB",
         "EPUB -> AZW3 (Calibre)",
     )
-    assert route.describe() == "DOCX → EPUB → bilingual EPUB → AZW3"
+    assert route.describe() == "DOCX -> EPUB -> bilingual EPUB -> AZW3"
 
 
 def test_epub_to_epub_route_does_not_need_calibre() -> None:
     route = route_for(Path("book.epub"), Path("dual.epub"))
     assert not route.needs_calibre
-    assert route.describe() == "EPUB → bilingual EPUB"
+    assert route.describe() == "EPUB -> bilingual EPUB"
 
 
 def test_service_uses_calibre_around_epub_core(tmp_path) -> None:

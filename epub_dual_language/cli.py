@@ -83,6 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Estimated max input tokens per translation request for token chunking.",
     )
     parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=3,
+        help="Maximum translation requests in flight at once (default: 3).",
+    )
+    parser.add_argument(
         "--layout",
         choices=("paragraph", "sentence"),
         default=DEFAULT_LAYOUT,
@@ -135,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--api-timeout must be at least 1 second.")
     if args.sentences_per_unit is not None and args.sentences_per_unit < 1:
         parser.error("--sentences-per-unit must be at least 1.")
+    if args.max_concurrency < 1:
+        parser.error("--max-concurrency must be at least 1.")
 
     output_path = args.output or output_path_for(args.input_epub, args.target_language)
     try:
@@ -167,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         target_language=args.target_language,
         chunking_strategy=args.chunking,
         max_tokens=args.max_tokens,
+        max_concurrency=args.max_concurrency,
         layout=args.layout,
         sentences_per_unit=args.sentences_per_unit,
         translation_style=args.translation_style,

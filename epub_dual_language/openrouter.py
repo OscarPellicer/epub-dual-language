@@ -380,14 +380,15 @@ class OpenRouterClient:
             )
 
     def _post_json(self, payload: dict) -> Any:
-        if not self.config.api_key:
+        if self.config.requires_api_key and not self.config.api_key:
             raise FatalOpenRouterError(
                 f"{self.config.display_name} API credentials are not configured."
             )
         headers = {
-            "Authorization": f"Bearer {self.config.api_key}",
             "Content-Type": "application/json",
         }
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
         headers.update(self.config.extra_headers)
         endpoint = normalize_base_url(self.config.base_url) + "/chat/completions"
         post = self._http_post or (requests.post if requests is not None else stdlib_post)

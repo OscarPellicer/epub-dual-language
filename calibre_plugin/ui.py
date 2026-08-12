@@ -170,11 +170,37 @@ class EpubDualLanguageAction(InterfaceAction):
             QMessageBox.warning(self.gui, "EPUB Dual Language", error)
             return
         settings = load_settings(PREFS)
+        model_catalog = []
+        catalog_status = (
+            "Model catalog lookup is disabled for this provider; enter its model ID manually."
+        )
+        if settings.provider_preset == "openrouter":
+            try:
+                from epub_dual_language.model_catalog import fetch_openrouter_models
+            except ImportError:
+                from .core.model_catalog import fetch_openrouter_models
+            try:
+                model_catalog = fetch_openrouter_models(timeout_seconds=3)
+                catalog_status = (
+                    f"OpenRouter catalog loaded ({len(model_catalog):,} models); "
+                    "type to filter."
+                )
+            except Exception as exc:
+                # The model field remains editable when the optional catalog is
+                # offline or slow, so catalog access never blocks translation.
+                model_catalog = []
+                catalog_status = (
+                    "OpenRouter catalog unavailable; enter a model ID manually. "
+                    f"Translation is unaffected. ({type(exc).__name__})"
+                )
         dialog = RunDialog(
             settings,
             tuple(available_inputs),
             self._available_output_formats(),
             self.gui,
+            input_paths=available_inputs,
+            model_catalog=model_catalog,
+            catalog_status=catalog_status,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
