@@ -108,7 +108,14 @@ jobs:
           with ZipFile(output) as archive:
               assert archive.testzip() is None
               assert archive.namelist()[0] == 'mimetype'
-              assert b'DRY RUN' in archive.read('EPUB/chapter.xhtml')
+              content_files = [
+                  name for name in archive.namelist()
+                  if Path(name).suffix.lower() in {'.htm', '.html', '.xhtml'}
+              ]
+              assert content_files, 'Converted EPUB contains no HTML/XHTML content files'
+              assert any(
+                  b'DRY RUN' in archive.read(name) for name in content_files
+              ), f'DRY RUN marker not found in EPUB content files: {content_files}'
           print(f'Validated {output} ({output.stat().st_size} bytes)')
           PY
 
