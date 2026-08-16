@@ -1,6 +1,6 @@
 import os
 
-from epub_dual_language.cli import build_parser, load_environment
+from epub_dual_language.cli import DEFAULT_MODEL, build_parser, load_environment
 
 
 def test_parser_defaults_match_launch_configuration() -> None:
@@ -8,11 +8,29 @@ def test_parser_defaults_match_launch_configuration() -> None:
 
     assert args.chunking == "tokens"
     assert args.max_tokens == 4000
-    assert args.max_concurrency == 3
+    assert args.max_concurrency == 0
+    assert args.minimum_unit_characters == 0
     assert args.layout == "paragraph"
     assert args.sentences_per_unit == 5
     assert args.translation_style == "italic-muted"
     assert args.translator_notes is True
+    assert args.model == DEFAULT_MODEL == "google/gemini-3.7-flash"
+    assert args.reasoning_effort == "auto"
+    assert args.overwrite is False
+
+
+def test_parser_accepts_provider_defined_reasoning_label() -> None:
+    args = build_parser().parse_args(
+        ["book.epub", "Spanish", "--reasoning-effort", "economy-v2"]
+    )
+
+    assert args.reasoning_effort == "economy-v2"
+
+
+def test_parser_accepts_explicit_overwrite() -> None:
+    args = build_parser().parse_args(["book.epub", "Spanish", "--overwrite"])
+
+    assert args.overwrite is True
 
 
 def test_load_environment_reads_dotenv_from_calling_directory(tmp_path, monkeypatch) -> None:

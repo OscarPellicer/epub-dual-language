@@ -20,8 +20,9 @@ class PluginSettings:
     provider_fallback_models: dict[str, str] = field(default_factory=dict)
     provider_prices: dict[str, dict[str, float]] = field(default_factory=dict)
     extra_headers: str = ""
-    model: str = "google/gemini-3-flash-preview"
+    model: str = "google/gemini-3.7-flash"
     fallback_model: str = ""
+    reasoning_effort: str = ""
     layout: str = "paragraph"
     sentences_per_unit: int = 5
     translation_style: str = "italic-muted"
@@ -32,9 +33,10 @@ class PluginSettings:
     output_format: str = "EPUB"
     chunking_strategy: str = "tokens"
     max_tokens: int = 4000
-    max_concurrency: int = 3
-    input_price_per_million: float = 0.5
-    output_price_per_million: float = 3.0
+    max_concurrency: int = 0
+    minimum_unit_characters: int = 0
+    input_price_per_million: float = 0.375
+    output_price_per_million: float = 1.875
     retries: int = 3
     timeout_seconds: int = 120
     diagnostic_retention: str = "last-run"
@@ -75,6 +77,10 @@ def settings_from_dict(values: MutableMapping[str, Any] | None) -> PluginSetting
             continue
         valid_prices[str(key)] = {"input": input_price, "output": output_price}
     cleaned["provider_prices"] = valid_prices
+    reasoning_effort = cleaned.get("reasoning_effort", "")
+    cleaned["reasoning_effort"] = (
+        reasoning_effort.strip() if isinstance(reasoning_effort, str) else ""
+    )
     legacy_key = cleaned.get("api_key")
     owner = cleaned.get("api_key_provider", "openrouter")
     if not had_saved_keys and legacy_key and owner not in cleaned["saved_keys"]:

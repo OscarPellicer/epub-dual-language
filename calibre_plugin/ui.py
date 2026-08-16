@@ -20,6 +20,8 @@ from qt.core import (
 
 from calibre_plugins.epub_dual_language.config import load_settings, save_settings
 from calibre_plugins.epub_dual_language.controller import (
+    next_dual_title,
+    next_versioned_path,
     saved_key_for_settings,
     options_from_settings,
     provider_from_settings,
@@ -49,13 +51,14 @@ class TranslationWorker(QObject):
     finished = pyqtSignal(object)
     failed = pyqtSignal(object)
 
-    def __init__(self, input_path, output_path, options, provider, cancellation):
+    def __init__(self, input_path, output_path, options, provider, cancellation, overwrite=False):
         super().__init__()
         self.input_path = input_path
         self.output_path = output_path
         self.options = options
         self.provider = provider
         self.cancellation = cancellation
+        self.overwrite = overwrite
         self._last_progress = TranslationProgress("starting", 0, 0)
 
     def run(self):
@@ -67,6 +70,7 @@ class TranslationWorker(QObject):
                 provider=self.provider,
                 progress_callback=self._report_progress,
                 cancellation=self.cancellation,
+                overwrite=self.overwrite,
             )
         except Exception as exc:  # A structured UI error is emitted on the main thread.
             self.failed.emit(
@@ -273,7 +277,6 @@ class EpubDualLanguageAction(InterfaceAction):
             deepcopy = getattr(metadata, "deepcopy", None)
             source_metadata = deepcopy() if callable(deepcopy) else copy.copy(metadata)
         self._closing = False
-        self._translation_active = True
         # Bind the metadata to the source book at job start. The selected row can
         # change while this background translation is running or when Calibre
         # refreshes its library view.
@@ -313,9 +316,22 @@ class EpubDualLanguageAction(InterfaceAction):
             naming=settings.output_naming,
         )
         output = output.with_suffix("." + self._output_format.lower())
+        self._replace_book_id = None
+        source_title = getattr(source_metadata, "title", None) or source.stem
         if settings.output_mode == "library":
+            collision = self._resolve_library_collision(
+                source_title, settings.target_language
+            )
+            if collision is None:
+                return
+            self._library_title, self._replace_book_id = collision
             output = Path(tempfile.gettempdir()) / output.name
+        else:
+            output = self._resolve_file_collision(output)
+            if output is None:
+                return
         self._output_path = output
+        self._translation_active = True
 
         self._cancellation = CancellationToken()
         self._finishing = False
@@ -325,7 +341,9 @@ class EpubDualLanguageAction(InterfaceAction):
         self._progress_dialog.canceled.connect(self._cancel_requested)
         self._progress_dialog.show()
         self._thread = QThread(self.gui)
-        self._worker = TranslationWorker(source, output, options, provider, self._cancellation)
+        self._worker = TranslationWorker(
+            source, output, options, provider, self._cancellation, overwrite=True
+        )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._update_progress)
@@ -400,13 +418,26 @@ class EpubDualLanguageAction(InterfaceAction):
                 db = getattr(self.gui.current_db, "new_api", self.gui.current_db)
                 # Use the metadata snapshot captured for the exact source book at
                 # job start, never the row that happens to be selected now.
+                if self._replace_book_id is not None:
+                    db.add_format(
+                        self._replace_book_id,
+                        self._output_format,
+                        str(result.output_path),
+                        replace=True,
+                    )
+                    self._refresh_library_view_after_add(1)
+                    self._remove_temporary_output()
+                    QMessageBox.information(
+                        self.gui,
+                        "Translation complete",
+                        f'Replaced the {self._output_format} format of "{self._library_title}".\n\n'
+                        f"{_result_summary(result)}",
+                    )
+                    return
                 mi = self._source_metadata
                 deepcopy = getattr(mi, "deepcopy", None)
                 translated_mi = deepcopy() if callable(deepcopy) else copy.copy(mi)
-                if getattr(translated_mi, "title", None):
-                    suffix = f" (Dual {self._target_language})"
-                    if suffix not in translated_mi.title:
-                        translated_mi.title = f"{translated_mi.title}{suffix}"
+                translated_mi.title = self._library_title
                 try:
                     from calibre.utils.localization import langnames_to_langcodes
 
@@ -440,6 +471,61 @@ class EpubDualLanguageAction(InterfaceAction):
             "Translation complete",
             f"Wrote {result.output_path}\n\n{_result_summary(result)}",
         )
+
+    def _resolve_library_collision(self, source_title, target_language):
+        db = getattr(self.gui.current_db, "new_api", self.gui.current_db)
+        base_title = f"{source_title} (Dual {target_language})"
+        titles = {
+            book_id: str(db.field_for("title", book_id, "") or "")
+            for book_id in db.all_book_ids()
+        }
+        exact_id = next(
+            (book_id for book_id, title in titles.items() if title.casefold() == base_title.casefold()),
+            None,
+        )
+        if exact_id is None:
+            return base_title, None
+        choice = self._collision_choice(
+            f'A Calibre book named "{base_title}" already exists.',
+            "Keep both creates a new version; Overwrite replaces the existing book's selected format.",
+        )
+        if choice == "cancel":
+            return None
+        if choice == "overwrite":
+            return base_title, exact_id
+        return next_dual_title(source_title, target_language, titles.values()), None
+
+    def _resolve_file_collision(self, output):
+        if not output.exists():
+            return output
+        choice = self._collision_choice(
+            f'An output file named "{output.name}" already exists.',
+            "Keep both creates a versioned filename; Overwrite replaces the existing file.",
+        )
+        if choice == "cancel":
+            return None
+        if choice == "overwrite":
+            return output
+        return next_versioned_path(output)
+
+    def _collision_choice(self, text, detail):
+        box = QMessageBox(self.gui)
+        box.setWindowTitle("Bilingual ebook already exists")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(text)
+        box.setInformativeText(detail)
+        keep_button = box.addButton("Keep both", QMessageBox.ButtonRole.AcceptRole)
+        overwrite_button = box.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(keep_button)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is keep_button:
+            return "keep"
+        if clicked is overwrite_button:
+            return "overwrite"
+        assert clicked is cancel_button or clicked is None
+        return "cancel"
 
     def _refresh_library_view_after_add(self, count):
         """Refresh Calibre's model after a main-thread database insertion.
@@ -510,23 +596,34 @@ class EpubDualLanguageAction(InterfaceAction):
         retry_button = None
         if stage in {"translation", "prepared", "translating"} and getattr(self, "_last_run", None) is not None and not self._cancellation.is_cancelled:
             retry_button = box.addButton("Retry", QMessageBox.ButtonRole.ActionRole)
-        box.addButton(QMessageBox.StandardButton.Close)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is open_button:
-            from qt.core import QDesktopServices
+        close_button = box.addButton(QMessageBox.StandardButton.Close)
+        while True:
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is None or clicked is close_button:
+                return
+            if retry_button is not None and clicked is retry_button:
+                self._start_translation(*self._last_run)
+                return
+            if clicked is open_button:
+                from qt.core import QDesktopServices
 
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path)))
-        elif clicked is copy_button:
-            from qt.core import QApplication
+                opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path)))
+                box.setInformativeText(
+                    "Opened the diagnostic log." if opened else "Could not open the diagnostic log."
+                )
+            elif clicked is copy_button:
+                from qt.core import QApplication
 
-            QApplication.clipboard().setText(sanitize_diagnostics(detail))
-        elif box.clickedButton() is bug_button:
-            from qt.core import QDesktopServices
+                QApplication.clipboard().setText(sanitize_diagnostics(detail))
+                box.setInformativeText("Sanitized diagnostics copied to the clipboard.")
+            elif clicked is bug_button:
+                from qt.core import QDesktopServices
 
-            QDesktopServices.openUrl(QUrl(BUG_URL))
-        elif retry_button is not None and clicked is retry_button:
-            self._start_translation(*self._last_run)
+                opened = QDesktopServices.openUrl(QUrl(BUG_URL))
+                box.setInformativeText(
+                    "Opened the bug-report page." if opened else "Could not open the bug-report page."
+                )
 
     def shutting_down(self):
         self._closing = True

@@ -8,7 +8,13 @@ import zipfile
 import pytest
 
 from calibre_plugin.config import PluginSettings, deserialize_settings, serialize_settings
-from calibre_plugin.controller import options_from_settings, provider_from_settings, selected_epub
+from calibre_plugin.controller import (
+    next_dual_title,
+    next_versioned_path,
+    options_from_settings,
+    provider_from_settings,
+    selected_epub,
+)
 from epub_dual_language.conversion import ConversionRoute, route_for
 from calibre_plugin import plugin_cli_arguments
 from epub_dual_language.diagnostics import sanitize_diagnostics
@@ -22,6 +28,7 @@ from epub_dual_language.models import (
     TranslationCancelled,
     TranslationOptions,
     UsageTotals,
+    is_openrouter_batch_model,
     normalize_base_url,
     resolve_api_key,
 )
@@ -38,6 +45,17 @@ def make_fixture(path: Path) -> None:
         archive.writestr("META-INF/container.xml", container)
         archive.writestr("OEBPS/content.opf", opf)
         archive.writestr("OEBPS/chapter.xhtml", chapter)
+
+
+def test_fresh_plugin_settings_use_gemini_37_defaults() -> None:
+    settings = PluginSettings()
+
+    assert settings.model == "google/gemini-3.7-flash"
+    assert settings.input_price_per_million == pytest.approx(0.375)
+    assert settings.output_price_per_million == pytest.approx(1.875)
+    assert settings.reasoning_effort == ""
+    assert settings.max_concurrency == 0
+    assert settings.minimum_unit_characters == 0
 
 
 def test_provider_url_normalization_and_presets() -> None:
@@ -67,6 +85,21 @@ def test_provider_url_normalization_and_presets() -> None:
             model="model",
             extra_headers={"Authorization": "Bearer other-key"},
         )
+
+
+def test_only_openrouter_batch_models_are_classified_as_asynchronous() -> None:
+    openrouter = ProviderConfig.openrouter(
+        api_key="x", model="google/gemini-3.7-flash:batch"
+    )
+    custom = ProviderConfig.custom(
+        display_name="Custom",
+        base_url="https://example.test/v1",
+        api_key="x",
+        model="local-model:batch",
+    )
+
+    assert is_openrouter_batch_model(openrouter)
+    assert not is_openrouter_batch_model(custom)
 
 
 def test_provider_usage_accumulates_tokens_and_optional_cost() -> None:
@@ -208,7 +241,7 @@ def test_service_dry_run_returns_result_and_validates_epub(tmp_path) -> None:
     assert "Processing first batch" in first_batch.message
 
 
-def test_processor_translates_chunks_concurrently_and_preserves_order(tmp_path) -> None:
+def test_processor_auto_concurrency_runs_all_chunks_and_preserves_order(tmp_path) -> None:
     source = tmp_path / "book.epub"
     output = tmp_path / "parallel.epub"
     make_fixture(source)
@@ -226,7 +259,7 @@ def test_processor_translates_chunks_concurrently_and_preserves_order(tmp_path) 
         translate_batch,
         target_language="English",
         max_tokens=1,
-        max_concurrency=2,
+        max_concurrency=0,
     )
 
     assert count == 2
@@ -246,11 +279,14 @@ def test_book_analysis_reports_units_distribution_requests_and_cost(tmp_path) ->
     assert analysis.request_count == 2
     assert analysis.minimum_tokens <= analysis.median_tokens <= analysis.maximum_tokens
     assert analysis.estimated_input_tokens > analysis.source_tokens
-    assert analysis.estimated_cost(0.5, 3.0) > 0
+    base_cost = analysis.estimated_cost(0.5, 3.0, contingency=1.0)
+    assert analysis.estimated_cost(0.5, 3.0) == pytest.approx(base_cost * 1.7)
 
 
-def test_openrouter_catalog_converts_per_token_prices_to_per_million(monkeypatch) -> None:
-    payload = b'{"data":[{"id":"vendor/model","name":"Model","pricing":{"prompt":"0.0000005","completion":"0.000003"}}]}'
+def test_openrouter_catalog_converts_prices_and_selects_minimum_reasoning(monkeypatch) -> None:
+    payload = b'{"data":[' \
+        b'{"id":"vendor/mandatory","name":"Mandatory","pricing":{"prompt":"0.0000005","completion":"0.000003"},"reasoning":{"mandatory":true,"supported_efforts":["high","medium","low","economy-v2"]}},' \
+        b'{"id":"vendor/optional","name":"Optional","pricing":{"prompt":"0.0000001","completion":"0.0000006"},"reasoning":{"mandatory":false,"supported_efforts":["max","low","none"]}}]}'
 
     class Response:
         def __enter__(self):
@@ -267,9 +303,12 @@ def test_openrouter_catalog_converts_per_token_prices_to_per_million(monkeypatch
 
     entries = model_catalog.fetch_openrouter_models()
 
-    assert entries[0].id == "vendor/model"
+    assert entries[0].id == "vendor/mandatory"
     assert entries[0].input_price_per_million == pytest.approx(0.5)
     assert entries[0].output_price_per_million == pytest.approx(3.0)
+    assert entries[0].minimum_reasoning_effort == "economy-v2"
+    assert entries[0].reasoning_efforts == ("economy-v2", "low", "medium", "high")
+    assert entries[1].minimum_reasoning_effort == "none"
 
 
 def test_openrouter_catalog_uses_stale_cache_when_refresh_fails(monkeypatch) -> None:
@@ -415,6 +454,35 @@ def test_output_naming_modes() -> None:
     source = Path("book.epub")
     assert output_path_for(source, "Spanish") == Path("book.spanish.dual.epub")
     assert output_path_for(source, "Spanish", naming="title") == Path("book (Dual Spanish).epub")
+
+
+def test_collision_versions_increment_without_overwriting(tmp_path) -> None:
+    titles = ["Book (Dual French)", "Book (Dual French v2)", "Book (Dual French v3)"]
+    assert next_dual_title("Book", "French", titles) == "Book (Dual French v4)"
+
+    output = tmp_path / "book.french.dual.epub"
+    output.touch()
+    output.with_name("book.french.dual v2.epub").touch()
+    assert next_versioned_path(output).name == "book.french.dual v3.epub"
+
+
+def test_translation_refuses_existing_output_unless_overwrite_is_explicit(tmp_path) -> None:
+    source = tmp_path / "book.epub"
+    output = tmp_path / "existing.epub"
+    make_fixture(source)
+    output.write_bytes(b"keep me")
+    service = TranslationService()
+    options = TranslationOptions(
+        source_language=None, target_language="Spanish", dry_run=True
+    )
+
+    with pytest.raises(FileExistsError, match="enable overwrite"):
+        service.translate(source, output, options=options)
+    assert output.read_bytes() == b"keep me"
+
+    result = service.translate(source, output, options=options, overwrite=True)
+    assert Path(result.output_path) == output
+    validate_epub(output)
 
 
 def test_epub_validation_requires_first_uncompressed_mimetype(tmp_path) -> None:

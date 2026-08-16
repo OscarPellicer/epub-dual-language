@@ -127,13 +127,13 @@ epub-dual-language "path/to/book.epub" "English" --dry-run --limit-units 20
 ```bash
 epub-dual-language INPUT_EPUB TARGET_LANGUAGE \
   --source-language German \
-  --model google/gemini-3-flash-preview \
+  --model google/gemini-3.7-flash \
   --fallback-model provider/fallback-model \
   --api-attempts 3 \
   --api-timeout 120 \
   --chunking tokens \
   --max-tokens 4000 \
-  --max-concurrency 3 \
+  --max-concurrency 0 \
   --layout paragraph \
   --sentences-per-unit 5 \
   --translation-style italic-muted \
@@ -145,11 +145,14 @@ epub-dual-language INPUT_EPUB TARGET_LANGUAGE \
 Important options:
 
 - `--model`: primary OpenRouter model.
+- `--overwrite`: explicitly replace an existing output file. Without it, the CLI stops before contacting the API and asks you to choose another `--output` name or pass `--overwrite`.
+- `--reasoning-effort`: any effort label accepted by the selected model, or `provider-default`. Default: `auto`, which polls the catalog and chooses the lowest advertised level. Labels are not hard-coded, so newly introduced provider levels work without a release.
 - `--fallback-model`: optional model used only when one isolated passage fails with the primary model.
 - `--api-attempts`: attempts for temporary connection, timeout, HTTP 408/429, or HTTP 5xx failures. Default: `3`.
 - `--api-timeout`: timeout in seconds for each API request. Default: `120`.
 - `--max-tokens`: estimated input budget for each initial translation batch. Default: `4000`.
-- `--max-concurrency`: maximum model requests sent in parallel. Default: `3`; use `1` for sequential requests if a provider rate-limits the run.
+- `--max-concurrency`: maximum model requests sent in parallel. Default: `0` (`Auto`), which sends every prepared request concurrently; use `1` for sequential requests or a positive cap if a provider rate-limits the run.
+- `--minimum-unit-characters`: leaves shorter units untranslated. Default: `0` (disabled). Set it to `5`, for example, to avoid translating isolated page/chapter markers such as `I` and `V`. The same setting is available under Advanced in Calibre and is included in the workload/cost estimate.
 - `--chunking`: `tokens` or `chapters`. Default: `tokens`.
 - `--layout`: `paragraph` or `sentence`. Default: `paragraph`.
 - `--sentences-per-unit`: with `--layout paragraph`, splits long paragraphs into groups of N consecutive sentences and interleaves each original group with its translation. Default: `5`.
@@ -160,11 +163,51 @@ Important options:
 
 ## Model choice and approximate book cost
 
-`google/gemini-3-flash-preview` remains the quality-oriented default. The much cheaper
-`openai/gpt-5.6-luna` is a strong economy option: local matched-passage tests across
-seven German and French literary EPUBs found broadly comparable quality, but neither
-model won every passage. Luna was often smoother, while Gemini was more precise on
-several idioms and ambiguous constructions.
+`google/gemini-3.7-flash` is the quality-oriented default. Before a paid OpenRouter
+run, the translator reads the selected model's advertised reasoning levels and chooses
+the cheapest valid one. For example, this currently selects `minimal` for Gemini 3.6,
+`low` for Gemini 3.7, and `none` for GPT-5.6 Luna. OpenRouter commonly returns efforts
+highest-first, so the translator explicitly reorders them from `none` through `max`
+before choosing. This applies to both the CLI and Calibre plugin. If the optional
+catalog is unavailable, translation remains usable and a warning explains that the
+provider default may apply.
+
+The cheaper `openai/gpt-5.6-luna` remains a good economy option. Earlier matched tests
+found it fluent, but less reliable on some names, violent idioms, and precise literary
+wording. `google/gemini-3-flash-preview` remains available for users who prefer the
+older model's sometimes more literal choices.
+
+### Model comparison
+
+The current default was selected using 70 matched passages from seven German and
+French books: *Drei Männer im Schnee*, *Momo*, *Die Verwandlung*, *L'Etranger*,
+*Madame Bovary*, *L'Ecume des jours*, and *Le mythe de Sisyphe*. Both models translated
+every passage without malformed output and reported no reasoning tokens. A blinded
+passage-level evaluation, followed by manual review of the substantive disagreements,
+produced these results:
+
+| Model | Preferred passages | Test cost | Slowest request |
+|---|---:|---:|---:|
+| Gemini 3.7 Flash (`low`) | 33 | $0.01786 | 10.5 s |
+| Gemini 3 Flash Preview | 16 | $0.02847 | 10.8 s |
+| Tie | 21 | — | — |
+
+Gemini 3.7 was preferred about twice as often and Gemini 3 Flash cost about 59% more
+for the matched workload. Neither model won every passage: for example, 3.7 sometimes
+softened a violent French idiom, while 3 Flash made other semantic, naturalness, and
+XHTML-preservation errors. The default therefore reflects the better aggregate result,
+not a claim that 3.7 is always superior.
+
+OpenRouter's asynchronous Batch API was also tested but is deliberately not exposed
+in the plugin. Two six-request Gemini 3.7 jobs took 5 minutes 12 seconds and 5 minutes
+28 seconds, while OpenRouter advertises only a 24-hour completion window. More
+importantly, several HTTP-200 batch results contained empty arrays, placeholder words,
+or malformed translations and were still charged. The tested beta endpoint also did
+not accept cancellation. Normal bounded requests with retries and recursive recovery
+remain safer for whole books; a book is split into chunks and those requests run in
+parallel. OpenRouter's catalog includes model IDs ending in `:batch`; selecting one in
+the run dialog shows a warning and the translator will ask you to remove the suffix
+instead of sending it to the incompatible synchronous endpoint.
 
 The Calibre run dialog searches OpenRouter's live text-model catalog as you type a
 model ID and fills its current input/output prices automatically. The model and prices
@@ -180,22 +223,24 @@ shows:
 - estimated input and output tokens; and
 - estimated total cost using the editable prices.
 
-The estimate assumes translated output is approximately the same token length as the
-source and adds 300 input tokens of prompt/JSON overhead per request. Actual billing
-can differ because languages have different token densities, models vary their output,
-retries add requests, and provider prices can change. The OpenRouter response remains
-the authoritative source for actual usage and cost.
+The underlying estimate assumes translated output is approximately the same token
+length as the source and adds 300 input tokens of prompt/JSON overhead per request.
+The displayed price then includes a 70% contingency because completed-book runs were
+consistently above the raw token estimate. Actual billing can still differ because
+languages have different token densities, reasoning tokens are billed as output,
+models vary their output, retries add requests, and provider prices can change. The
+OpenRouter response remains the authoritative source for actual usage and cost.
 
 Representative whole-book estimates from the local test library, using the current
 defaults and catalog prices at the time of testing:
 
-| Book | Units | Gemini estimate | Luna estimate |
+| Book | Units | Gemini 3.7 estimate | Luna estimate |
 |---|---:|---:|---:|
-| *Die Verwandlung* | 179 | $0.079 | $0.016 |
-| *L'Etranger* | 504 | $0.154 | $0.031 |
-| *Trotzdem Ja zum Leben sagen* | 1,139 | $0.251 | $0.050 |
-| *Momo* | 2,194 | $0.300 | $0.060 |
-| *Madame Bovary* | 3,246 | $0.552 | $0.110 |
+| *Die Verwandlung* | 179 | $0.087 | $0.027 |
+| *L'Etranger* | 504 | $0.168 | $0.052 |
+| *Trotzdem Ja zum Leben sagen* | 1,139 | $0.275 | $0.085 |
+| *Momo* | 2,194 | $0.328 | $0.102 |
+| *Madame Bovary* | 3,246 | $0.605 | $0.187 |
 
 These are planning estimates, not spending guarantees. Check the values shown in the
 run dialog immediately before starting a whole-book translation.
@@ -237,9 +282,12 @@ The OPF unique identifier is also replaced with a new deterministic dual-edition
 
 `--chunking tokens` is the default. It walks the EPUB in reading order and packs paragraphs or sentences into model requests until the estimated `--max-tokens` budget is reached. Small samples can therefore fit into a single API call even if they cross EPUB file boundaries.
 
-Up to three chunks are translated concurrently by default. Results are retained in
-reading order even when requests finish out of order. Set `--max-concurrency 1` for
-sequential requests, or lower concurrency if a provider returns rate-limit errors.
+All prepared chunks are translated concurrently by default (`--max-concurrency 0`).
+Concurrency follows the number of API requests, not the much larger number of
+paragraph units: a 1,000-unit book split into 18 requests uses 18 workers. Results are
+retained in reading order even when requests finish out of order. Set
+`--max-concurrency 1` for sequential requests, or use any positive cap up to 1,000 if
+a provider returns rate-limit errors.
 
 `--chunking chapters` sends one EPUB spine document at a time. Many EPUBs store chapters as separate XHTML files, so this often approximates chapter-by-chapter translation. It is simple, but very long chapters can create large requests.
 
@@ -281,7 +329,7 @@ Example using a fallback model:
 ```bash
 epub-dual-language "book.epub" "Spanish" \
   --source-language French \
-  --model google/gemini-3-flash-preview \
+  --model google/gemini-3.7-flash \
   --fallback-model provider/fallback-model \
   --chunking tokens \
   --max-tokens 4000
@@ -405,7 +453,7 @@ The settings screen provides four isolated provider presets:
 
 | Preset | Default endpoint | Initial model | Credentials |
 |---|---|---|---|
-| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-3-flash-preview` | OpenRouter key required |
+| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-3.7-flash` | OpenRouter key required |
 | OpenAI | `https://api.openai.com/v1` | `gpt-5-mini` | OpenAI key required |
 | Ollama (local) | `http://localhost:11434/v1` | `qwen3:8b` | Not required |
 | Custom | User supplied | User supplied | Optional, depending on service |

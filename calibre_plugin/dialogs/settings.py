@@ -141,8 +141,16 @@ class SettingsWidget(QWidget):
         self.max_tokens.setRange(1, 1000000)
         self.max_tokens.setValue(self.settings.max_tokens)
         self.concurrency = QSpinBox()
-        self.concurrency.setRange(1, 16)
+        self.concurrency.setRange(0, 1000)
+        self.concurrency.setSpecialValueText("Auto (all requests)")
         self.concurrency.setValue(self.settings.max_concurrency)
+        self.minimum_characters = QSpinBox()
+        self.minimum_characters.setRange(0, 1000)
+        self.minimum_characters.setSpecialValueText("Disabled")
+        self.minimum_characters.setValue(self.settings.minimum_unit_characters)
+        self.minimum_characters.setToolTip(
+            "Leave shorter units unchanged; 5 avoids isolated Roman numeral markers."
+        )
         self.retries = QSpinBox()
         self.retries.setRange(1, 20)
         self.retries.setValue(self.settings.retries)
@@ -218,6 +226,8 @@ class SettingsWidget(QWidget):
         pair(advanced_grid, 0, "Chunking strategy", self.chunking, "Maximum token estimate", self.max_tokens)
         pair(advanced_grid, 1, "Retries", self.retries, "Timeout (seconds)", self.timeout)
         pair(advanced_grid, 2, "Parallel requests", self.concurrency, "Diagnostic retention", self.retention)
+        advanced_grid.addWidget(QLabel("Minimum unit characters"), 3, 0)
+        advanced_grid.addWidget(self.minimum_characters, 3, 1)
 
         help_label = QLabel(
             "Credentials come from the selected service: an OpenRouter key is for "
@@ -270,7 +280,7 @@ class SettingsWidget(QWidget):
         self._active_provider = self.provider.currentData()
         self.api_key.setText(self._saved_keys.get(self._active_provider, ""))
         default_models = {
-            "openrouter": "google/gemini-3-flash-preview",
+            "openrouter": "google/gemini-3.7-flash",
             "openai": "gpt-5-mini",
             "ollama": "qwen3:8b",
             "custom": "",
@@ -353,6 +363,7 @@ class SettingsWidget(QWidget):
             chunking_strategy=self.chunking.currentText(),
             max_tokens=self.max_tokens.value(),
             max_concurrency=self.concurrency.value(),
+            minimum_unit_characters=self.minimum_characters.value(),
             input_price_per_million=float(prices.get("input", 0)),
             output_price_per_million=float(prices.get("output", 0)),
             model=self.model.text().strip(),

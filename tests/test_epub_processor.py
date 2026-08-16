@@ -1,3 +1,5 @@
+import zipfile
+
 from bs4 import BeautifulSoup
 
 from epub_dual_language.epub_processor import (
@@ -6,7 +8,26 @@ from epub_dual_language.epub_processor import (
     _html_named_entities_to_unicode,
     _insert_paragraph_translations,
     _updated_metadata_soup,
+    _write_epub_with_replacements,
 )
+
+
+def test_writer_normalizes_mimetype_as_first_uncompressed_member(tmp_path) -> None:
+    source = tmp_path / "misordered.epub"
+    output = tmp_path / "fixed.epub"
+    with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("META-INF/container.xml", "<container/>")
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("chapter.xhtml", "<html/>")
+
+    _write_epub_with_replacements(source, output, {})
+
+    with zipfile.ZipFile(output) as archive:
+        first = archive.infolist()[0]
+        assert first.filename == "mimetype"
+        assert first.compress_type == zipfile.ZIP_STORED
+        assert archive.read("mimetype") == b"application/epub+zip"
+        assert archive.namelist().count("mimetype") == 1
 
 
 def test_extract_units_includes_headings_and_paragraph_divs() -> None:
@@ -49,6 +70,39 @@ def test_extract_units_includes_leaf_divs_with_generated_classes() -> None:
         "<span>First generated paragraph.</span>",
         "<span>Second generated paragraph.</span>",
     ]
+
+
+def test_extract_units_includes_leading_span_before_block_paragraphs() -> None:
+    soup = BeautifulSoup(
+        """
+        <html><body><div class="chapter">
+          <span>Opening paragraph stored directly in the chapter wrapper.</span>
+          <p>Second paragraph.</p>
+        </div></body></html>
+        """,
+        "xml",
+    )
+
+    units = _extract_units("chapter", soup, "paragraph", None, 0)
+
+    assert [unit.text for unit, _tag in units] == [
+        "Opening paragraph stored directly in the chapter wrapper.",
+        "Second paragraph.",
+    ]
+    assert [tag.name for _unit, tag in units] == ["span", "p"]
+
+
+def test_extract_units_skips_units_below_configured_character_minimum() -> None:
+    soup = BeautifulSoup(
+        "<html><body><p>V</p><p>III</p><p>Chapter One</p></body></html>",
+        "xml",
+    )
+
+    units = _extract_units(
+        "chapter", soup, "paragraph", None, 0, minimum_unit_characters=5
+    )
+
+    assert [unit.text for unit, _tag in units] == ["Chapter One"]
 
 
 def test_extract_units_treats_table_as_one_fragment() -> None:

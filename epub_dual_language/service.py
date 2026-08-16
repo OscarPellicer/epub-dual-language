@@ -44,6 +44,7 @@ class TranslationService:
         progress_callback: ProgressCallback | None = None,
         cancellation: CancellationToken | None = None,
         preflight_only: bool = False,
+        overwrite: bool = False,
     ) -> TranslationResult:
         started = time.monotonic()
         input_path = input_path.resolve()
@@ -54,6 +55,10 @@ class TranslationService:
         output_path = output_path.resolve()
         if input_path == output_path:
             raise ValueError("The output book must be separate from the original.")
+        if output_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"Output already exists: {output_path}. Choose another name or enable overwrite."
+            )
 
         route = route_for(input_path, output_path)
         if route.needs_calibre:
@@ -143,6 +148,7 @@ class TranslationService:
                 chunking_strategy=options.chunking_strategy,
                 max_tokens=options.max_tokens,
                 max_concurrency=options.max_concurrency,
+                minimum_unit_characters=options.minimum_unit_characters,
                 layout=options.layout,
                 sentences_per_unit=options.sentences_per_unit,
                 translation_style=options.translation_style,

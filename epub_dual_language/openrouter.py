@@ -11,7 +11,13 @@ try:
 except ImportError:  # Calibre does not ship requests in all supported releases.
     requests = None  # type: ignore[assignment]
 
-from .models import ProviderConfig, UsageTotals, normalize_base_url
+from .models import (
+    OPENROUTER_BASE_URL,
+    ProviderConfig,
+    UsageTotals,
+    is_openrouter_batch_model,
+    normalize_base_url,
+)
 from .diagnostics import sanitize_diagnostics
 from .http_transport import (
     TransportConnectionError,
@@ -66,6 +72,7 @@ class OpenRouterConfig:
     site_url: str = "http://localhost"
     timeout_seconds: int = 120
     retries: int = 3
+    reasoning_effort: str | None = None
 
 
 class OpenRouterClient:
@@ -77,6 +84,7 @@ class OpenRouterClient:
                 fallback_model=config.fallback_model,
                 timeout_seconds=config.timeout_seconds,
                 retries=config.retries,
+                reasoning_effort=config.reasoning_effort,
                 extra_headers={
                     "HTTP-Referer": config.site_url,
                     "X-Title": config.app_name,
@@ -426,6 +434,13 @@ class OpenRouterClient:
         *,
         model: str | None = None,
     ) -> dict:
+        selected_model = model or self.config.model
+        if is_openrouter_batch_model(self.config, selected_model):
+            raise FatalOpenRouterError(
+                "OpenRouter :batch models require its asynchronous Batch API, which "
+                "this translator does not use. Select the same model without the "
+                "':batch' suffix."
+            )
         source = source_language or "the source language"
         note_instruction = (
             "You may add very short translator notes in square brackets, but only for "
@@ -462,8 +477,8 @@ class OpenRouterClient:
         book = _book_context_payload(book_context)
         if book:
             user["book"] = book
-        return {
-            "model": model or self.config.model,
+        payload = {
+            "model": selected_model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
@@ -471,6 +486,21 @@ class OpenRouterClient:
             "response_format": {"type": "json_object"},
             "temperature": 0.2,
         }
+        reasoning_effort = self.config.reasoning_effort
+        if (
+            reasoning_effort is None
+            and self.config.base_url == OPENROUTER_BASE_URL
+            and selected_model.removesuffix(":batch") == "google/gemini-3.7-flash"
+        ):
+            # Preserve a safe minimum for direct callers that do not use the
+            # catalog-aware CLI or Calibre configuration path.
+            reasoning_effort = "low"
+        if reasoning_effort and selected_model == self.config.model:
+            payload["reasoning"] = {
+                "effort": reasoning_effort,
+                "exclude": True,
+            }
+        return payload
 
 
 def parse_translation_response(content: str, expected_count: int | None = None) -> dict[int, str]:

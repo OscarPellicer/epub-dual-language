@@ -112,6 +112,66 @@ def test_payload_includes_book_context_when_available() -> None:
     assert "do not mention or explain that context" in content
 
 
+def test_openrouter_gemini_37_uses_minimum_reasoning_effort() -> None:
+    client = OpenRouterClient(
+        OpenRouterConfig(api_key="test", model="google/gemini-3.7-flash")
+    )
+
+    payload = client._build_payload(  # noqa: SLF001 - provider contract test.
+        ["Text"], "English", "German", translator_notes=False
+    )
+
+    assert payload["reasoning"] == {"effort": "low", "exclude": True}
+
+
+def test_catalog_selected_minimum_reasoning_is_added_to_payload() -> None:
+    from epub_dual_language.models import ProviderConfig
+
+    client = OpenRouterClient(
+        ProviderConfig.openrouter(
+            api_key="test",
+            model="google/gemini-3.6-flash",
+            reasoning_effort="minimal",
+        )
+    )
+
+    payload = client._build_payload(  # noqa: SLF001 - provider contract test.
+        ["Text"], "English", "German", translator_notes=False
+    )
+
+    assert payload["reasoning"] == {"effort": "minimal", "exclude": True}
+
+
+def test_custom_provider_does_not_receive_openrouter_reasoning_options() -> None:
+    from epub_dual_language.models import ProviderConfig
+
+    client = OpenRouterClient(
+        ProviderConfig.custom(
+            display_name="Custom",
+            base_url="https://example.test/v1",
+            api_key="test",
+            model="google/gemini-3.7-flash",
+        )
+    )
+
+    payload = client._build_payload(  # noqa: SLF001 - provider contract test.
+        ["Text"], "English", "German", translator_notes=False
+    )
+
+    assert "reasoning" not in payload
+
+
+def test_openrouter_batch_suffix_is_rejected_with_actionable_message() -> None:
+    client = OpenRouterClient(
+        OpenRouterConfig(api_key="test", model="google/gemini-3.7-flash:batch")
+    )
+
+    with pytest.raises(FatalOpenRouterError, match="without the ':batch' suffix"):
+        client._build_payload(  # noqa: SLF001 - provider contract test.
+            ["Text"], "English", "German", translator_notes=False
+        )
+
+
 def test_failed_batch_is_recursively_split(monkeypatch: pytest.MonkeyPatch) -> None:
     client = OpenRouterClient(
         OpenRouterConfig(api_key="test", model="test-model", retries=1)

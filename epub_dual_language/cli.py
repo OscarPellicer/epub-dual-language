@@ -12,7 +12,7 @@ from .service import TranslationService
 from .epub_validation import output_path_for
 
 
-DEFAULT_MODEL = "google/gemini-3-flash-preview"
+DEFAULT_MODEL = "google/gemini-3.7-flash"
 DEFAULT_CHUNKING = "tokens"
 DEFAULT_MAX_TOKENS = 4000
 DEFAULT_LAYOUT = "paragraph"
@@ -49,11 +49,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output ebook path. Its extension selects any format supported by Calibre.",
     )
     parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace an existing output file. Without this flag, existing output is an error.",
+    )
+    parser.add_argument(
         "--calibre-path",
         type=Path,
         help="Path to ebook-convert or its containing Calibre directory.",
     )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model name.")
+    parser.add_argument(
+        "--reasoning-effort",
+        default="auto",
+        help=(
+            "Reasoning level accepted by the selected model, or 'provider-default'. "
+            "Default: auto (poll the model catalog and choose its lowest advertised level)."
+        ),
+    )
     parser.add_argument(
         "--fallback-model",
         help="Optional model to try once a passage fails with the primary model.",
@@ -85,14 +98,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-concurrency",
         type=int,
-        default=3,
-        help="Maximum translation requests in flight at once (default: 3).",
+        default=0,
+        help=(
+            "Maximum translation requests in flight at once. Default: 0 (all "
+            "prepared requests concurrently)."
+        ),
     )
     parser.add_argument(
         "--layout",
         choices=("paragraph", "sentence"),
         default=DEFAULT_LAYOUT,
         help="How to interleave original and translated text.",
+    )
+    parser.add_argument(
+        "--minimum-unit-characters",
+        type=int,
+        default=0,
+        help="Skip translation units shorter than this many characters. Use 0 to disable.",
     )
     parser.add_argument(
         "--sentences-per-unit",
@@ -141,21 +163,45 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--api-timeout must be at least 1 second.")
     if args.sentences_per_unit is not None and args.sentences_per_unit < 1:
         parser.error("--sentences-per-unit must be at least 1.")
-    if args.max_concurrency < 1:
-        parser.error("--max-concurrency must be at least 1.")
+    if args.max_concurrency < 0:
+        parser.error("--max-concurrency cannot be negative.")
+    if args.minimum_unit_characters < 0:
+        parser.error("--minimum-unit-characters cannot be negative.")
 
     output_path = args.output or output_path_for(args.input_epub, args.target_language)
+    if output_path.exists() and not args.overwrite:
+        parser.error(
+            f"Output already exists: {output_path}. Use --overwrite or choose a different --output name."
+        )
     try:
         route = route_for(args.input_epub, output_path)
     except ValueError as exc:
         parser.error(str(exc))
     print(f"Conversion path: {route.describe()}")
+    reasoning_effort = (
+        args.reasoning_effort
+        if args.reasoning_effort not in {"auto", "provider-default"}
+        else None
+    )
+    if not args.dry_run and args.reasoning_effort == "auto":
+        try:
+            from .model_catalog import minimum_reasoning_effort_for_model
+
+            reasoning_effort = minimum_reasoning_effort_for_model(
+                args.model, timeout_seconds=5
+            )
+        except Exception as exc:
+            print(
+                "Warning: could not determine the model's minimum reasoning "
+                f"setting ({type(exc).__name__}); provider defaults will apply."
+            )
     provider = ProviderConfig.openrouter(
         api_key=None,
         model=args.model,
         fallback_model=args.fallback_model,
         timeout_seconds=args.api_timeout,
         retries=args.api_attempts,
+        reasoning_effort=reasoning_effort,
         extra_headers=OPENROUTER_ATTRIBUTION_HEADERS,
     )
     api_key, _source = resolve_api_key(provider)
@@ -165,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         fallback_model=args.fallback_model,
         timeout_seconds=args.api_timeout,
         retries=args.api_attempts,
+        reasoning_effort=reasoning_effort,
         extra_headers=OPENROUTER_ATTRIBUTION_HEADERS,
     )
     if not args.dry_run and not api_key:
@@ -176,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         chunking_strategy=args.chunking,
         max_tokens=args.max_tokens,
         max_concurrency=args.max_concurrency,
+        minimum_unit_characters=args.minimum_unit_characters,
         layout=args.layout,
         sentences_per_unit=args.sentences_per_unit,
         translation_style=args.translation_style,
@@ -221,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             options=options,
             provider=provider,
             progress_callback=report,
+            overwrite=args.overwrite,
         )
     finally:
         progress_bar.close()
@@ -228,6 +277,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Wrote {result.output_path}")
     print(f"Translated units: {result.translated_units}")
     print(f"Model: {args.model if not args.dry_run else 'dry-run'}")
+    if not args.dry_run:
+        if args.reasoning_effort == "auto" and reasoning_effort:
+            print(f"Reasoning effort: {reasoning_effort} (model minimum)")
+        elif args.reasoning_effort == "provider-default":
+            print("Reasoning effort: provider default")
+        elif reasoning_effort:
+            print(f"Reasoning effort: {reasoning_effort} (explicit)")
     print(f"Total time: {_format_duration(result.elapsed_seconds)}")
     if result.prompt_tokens or result.completion_tokens:
         print(

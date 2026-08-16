@@ -31,10 +31,13 @@ TRANSLATABLE_TAGS = {
     "dd",
     "table",
 }
-OPTIONAL_TRANSLATABLE_TAGS = {"div"}
+OPTIONAL_TRANSLATABLE_TAGS = {"div", "span"}
 STYLE_BLOCK = """
 .dual-translation {
   margin-top: -0.25em;
+}
+span.dual-translation {
+  display: block;
 }
 .dual-style-italic {
   font-style: italic;
@@ -70,10 +73,11 @@ def translate_epub(
     target_language: str,
     chunking_strategy: str = "tokens",
     max_tokens: int = 1800,
-    max_concurrency: int = 3,
+    max_concurrency: int = 0,
     layout: str = "paragraph",
     sentences_per_unit: int | None = None,
     translation_style: str = "italic",
+    minimum_unit_characters: int = 0,
     limit_units: int | None = None,
     dry_run: bool = False,
     progress_callback: ProgressCallback | None = None,
@@ -108,6 +112,7 @@ def translate_epub(
                 limit_units,
                 len(units),
                 sentences_per_unit,
+                minimum_unit_characters,
             )
             for unit, tag in item_units:
                 units.append(unit)
@@ -150,8 +155,16 @@ def translate_epub(
 
     completed_chunks = 0
     chunk_translations = {}
-    if not dry_run and total_chunks > 1 and max_concurrency > 1:
-        worker_count = min(max_concurrency, total_chunks)
+    if (
+        not dry_run
+        and total_chunks > 1
+        and (max_concurrency == 0 or max_concurrency > 1)
+    ):
+        worker_count = (
+            total_chunks
+            if max_concurrency == 0
+            else min(max_concurrency, total_chunks)
+        )
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             futures = {
                 executor.submit(translate_chunk, number, chunk): number
@@ -396,6 +409,7 @@ def _extract_units(
     limit_units: int | None,
     existing_count: int,
     sentences_per_unit: int | None = None,
+    minimum_unit_characters: int = 0,
 ) -> list[tuple[TextUnit, Tag]]:
     body = soup.find("body")
     if body is None:
@@ -424,6 +438,8 @@ def _extract_units(
         else:
             pieces = [text]
         for piece in pieces:
+            if len(piece.strip()) < minimum_unit_characters:
+                continue
             if limit_units is not None and existing_count + len(pairs) >= limit_units:
                 return pairs
             pairs.append((TextUnit(item_id=item_id, unit_id=next_unit_id, text=piece), tag))
@@ -443,13 +459,20 @@ def _inside_translatable_parent(tag: Tag) -> bool:
 def _is_translatable_tag(tag: Tag) -> bool:
     if tag.name in TRANSLATABLE_TAGS:
         return True
+    if tag.name == "span":
+        parent = tag.parent
+        return (
+            isinstance(parent, Tag)
+            and parent.name == "div"
+            and parent.find(TRANSLATABLE_TAGS, recursive=False) is not None
+        )
     if tag.name not in OPTIONAL_TRANSLATABLE_TAGS:
         return False
     # EPUB generators use many arbitrary class names for paragraphs (for
     # example Calibre's ``calibre14``/``calibre15``). Treat a leaf block div
     # as prose regardless of its class, while rejecting structural wrapper
     # divs that contain another candidate block.
-    return not tag.find(TRANSLATABLE_TAGS | OPTIONAL_TRANSLATABLE_TAGS)
+    return not tag.find(TRANSLATABLE_TAGS | {"div"})
 
 
 def _insert_paragraph_translations(
@@ -674,7 +697,15 @@ def _write_epub_with_replacements(
 ) -> None:
     with zipfile.ZipFile(input_path, "r") as source_epub:
         with zipfile.ZipFile(output_path, "w") as output_epub:
+            # Some otherwise readable EPUBs have a misplaced or compressed
+            # mimetype member. Always normalize it: EPUB requires this exact
+            # uncompressed entry to be physically first in the ZIP archive.
+            mimetype_info = zipfile.ZipInfo("mimetype")
+            mimetype_info.compress_type = zipfile.ZIP_STORED
+            output_epub.writestr(mimetype_info, b"application/epub+zip")
             for info in source_epub.infolist():
+                if info.filename == "mimetype":
+                    continue
                 if info.filename in replacements:
                     data = str(replacements[info.filename]).encode("utf-8")
                     output_epub.writestr(info, data)

@@ -19,6 +19,9 @@ from .epub_processor import (
 )
 
 
+COST_ESTIMATE_CONTINGENCY = 1.7
+
+
 @dataclass(frozen=True)
 class BookAnalysis:
     unit_count: int
@@ -31,11 +34,17 @@ class BookAnalysis:
     estimated_input_tokens: int
     estimated_output_tokens: int
 
-    def estimated_cost(self, input_per_million: float, output_per_million: float) -> float:
-        return (
+    def estimated_cost(
+        self,
+        input_per_million: float,
+        output_per_million: float,
+        contingency: float = COST_ESTIMATE_CONTINGENCY,
+    ) -> float:
+        base_cost = (
             self.estimated_input_tokens * input_per_million
             + self.estimated_output_tokens * output_per_million
         ) / 1_000_000
+        return base_cost * contingency
 
 
 def analyze_epub(
@@ -46,6 +55,7 @@ def analyze_epub(
     chunking_strategy: str = "tokens",
     max_tokens: int = 4000,
     limit_units: int | None = None,
+    minimum_unit_characters: int = 0,
 ) -> BookAnalysis:
     opf_path, base = _opf_path_and_base(path)
     del opf_path
@@ -67,6 +77,7 @@ def analyze_epub(
                     limit_units,
                     len(units),
                     sentences_per_unit,
+                    minimum_unit_characters,
                 )
             )
             if limit_units is not None and len(units) >= limit_units:

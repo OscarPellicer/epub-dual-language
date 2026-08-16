@@ -87,6 +87,11 @@ class RunDialog(QDialog):
         self._original_settings = settings
         self._input_paths = input_paths or {}
         self._model_catalog = {entry.id: entry for entry in model_catalog}
+        self._catalog_status = catalog_status or (
+            f"OpenRouter catalog loaded ({len(model_catalog):,} models); type to filter."
+            if model_catalog
+            else "Enter the model ID used by the selected provider."
+        )
         self._analysis = None
         self.setWindowTitle("Create dual-language ebook")
         form = QGridLayout()
@@ -107,6 +112,11 @@ class RunDialog(QDialog):
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self.model.setCompleter(completer)
+        self.reasoning = QComboBox()
+        self.reasoning.addItem("Provider default", "provider-default")
+        self.reasoning.setToolTip(
+            "The lowest available reasoning level is recommended for book translation."
+        )
         self.input_format = QComboBox()
         self.input_format.addItems(available_inputs)
         self.output_format = QComboBox()
@@ -144,17 +154,12 @@ class RunDialog(QDialog):
         pair(0, "Source language (blank = Auto)", self.source, "Target language", self.target)
         pair(1, "Input format", self.input_format, "Output format", self.output_format)
         pair(2, "Model", self.model, "Optional sample limit", self.sample)
-        self.model_status = QLabel(
-            catalog_status
-            or (
-                f"OpenRouter catalog loaded ({len(model_catalog):,} models); type to filter."
-                if model_catalog
-                else "Enter the model ID used by the selected provider."
-            )
-        )
+        self.model_status = QLabel(self._catalog_status)
         self.model_status.setStyleSheet("QLabel { color: palette(mid); }")
         self.model_status.setWordWrap(True)
-        form.addWidget(self.model_status, 3, 1, 1, 3)
+        form.addWidget(QLabel("Reasoning"), 3, 0)
+        form.addWidget(self.reasoning, 3, 1)
+        form.addWidget(self.model_status, 3, 2, 1, 2)
         form.addWidget(self.dry_run, 4, 0, 1, 4)
 
         estimate = QGroupBox("Book estimate")
@@ -216,8 +221,17 @@ class RunDialog(QDialog):
         self.max_tokens.setRange(1, 1000000)
         self.max_tokens.setValue(settings.max_tokens)
         self.concurrency = QSpinBox()
-        self.concurrency.setRange(1, 16)
+        self.concurrency.setRange(0, 1000)
+        self.concurrency.setSpecialValueText("Auto (all requests)")
         self.concurrency.setValue(settings.max_concurrency)
+        self.minimum_characters = QSpinBox()
+        self.minimum_characters.setRange(0, 1000)
+        self.minimum_characters.setSpecialValueText("Disabled")
+        self.minimum_characters.setValue(settings.minimum_unit_characters)
+        self.minimum_characters.setToolTip(
+            "Units shorter than this are left unchanged. This avoids translating "
+            "isolated page markers such as I or V. Use 0 to translate everything."
+        )
         self.retries = QSpinBox()
         self.retries.setRange(1, 20)
         self.retries.setValue(settings.retries)
@@ -234,6 +248,8 @@ class RunDialog(QDialog):
         advanced_form.addWidget(self.timeout, 1, 3)
         advanced_form.addWidget(QLabel("Parallel requests"), 2, 0)
         advanced_form.addWidget(self.concurrency, 2, 1)
+        advanced_form.addWidget(QLabel("Minimum unit characters"), 2, 2)
+        advanced_form.addWidget(self.minimum_characters, 2, 3)
         advanced_form.addWidget(QLabel("Layout"), 3, 0)
         advanced_form.addWidget(self.layout_choice, 3, 1)
         advanced_form.addWidget(QLabel("Sentences per unit"), 3, 2)
@@ -260,6 +276,7 @@ class RunDialog(QDialog):
         self.sample.valueChanged.connect(self._analyze_book)
         self.max_tokens.valueChanged.connect(self._analyze_book)
         self.concurrency.valueChanged.connect(self._update_analysis_label)
+        self.minimum_characters.valueChanged.connect(self._analyze_book)
         self.sentences.valueChanged.connect(self._analyze_book)
         self.layout_choice.currentTextChanged.connect(self._analyze_book)
         self.chunking.currentTextChanged.connect(self._analyze_book)
@@ -281,6 +298,7 @@ class RunDialog(QDialog):
                 "source_language": self.source.text().strip(),
                 "target_language": self.target.text().strip(),
                 "model": self.model.currentText().strip(),
+                "reasoning_effort": self.reasoning.currentData() or "provider-default",
                 "output_format": self.output_format.currentText(),
                 "layout": self.layout_choice.currentText(),
                 "sentences_per_unit": self.sentences.value(),
@@ -289,6 +307,7 @@ class RunDialog(QDialog):
                 "chunking_strategy": self.chunking.currentText(),
                 "max_tokens": self.max_tokens.value(),
                 "max_concurrency": self.concurrency.value(),
+                "minimum_unit_characters": self.minimum_characters.value(),
                 "input_price_per_million": self.input_price.value(),
                 "output_price_per_million": self.output_price.value(),
                 "provider_models": provider_models,
@@ -307,7 +326,16 @@ class RunDialog(QDialog):
 
         try:
             settings = self.values(self._original_settings)
-            provider_from_settings(settings, None)
+            provider = provider_from_settings(settings, None)
+            try:
+                from epub_dual_language.models import is_openrouter_batch_model
+            except ImportError:
+                from ..core.models import is_openrouter_batch_model
+            if is_openrouter_batch_model(provider):
+                raise ValueError(
+                    "OpenRouter :batch models are asynchronous and are not supported "
+                    "by this translator. Select the same model without the ':batch' suffix."
+                )
             options_from_settings(settings, dry_run=self.is_dry_run())
         except (TypeError, ValueError) as exc:
             QMessageBox.warning(self, "Invalid run settings", str(exc))
@@ -339,12 +367,52 @@ class RunDialog(QDialog):
         )
 
     def _model_changed(self, model_id):
-        entry = self._model_catalog.get(model_id.strip())
+        selected = model_id.strip()
+        entry = self._model_catalog.get(selected)
         if entry is not None:
             self.input_price.setValue(entry.input_price_per_million)
             self.output_price.setValue(entry.output_price_per_million)
             self.model.setToolTip(entry.name)
+        self._update_reasoning_choices(selected, entry)
+        if (
+            self._original_settings.provider_preset == "openrouter"
+            and selected.lower().endswith(":batch")
+        ):
+            self.model_status.setText(
+                "⚠ OpenRouter :batch models use a separate asynchronous API and "
+                "cannot be used here. Select the same model without ':batch'."
+            )
+            self.model_status.setStyleSheet(
+                "QLabel { color: #e0a000; font-weight: 600; }"
+            )
+        else:
+            status = self._catalog_status
+            if entry is not None and entry.minimum_reasoning_effort:
+                status += (
+                    f" Lowest ({entry.minimum_reasoning_effort}) is recommended "
+                    "for book translation."
+                )
+            self.model_status.setText(status)
+            self.model_status.setStyleSheet("QLabel { color: palette(mid); }")
         self._update_analysis_label()
+
+    def _update_reasoning_choices(self, selected, entry):
+        self.reasoning.blockSignals(True)
+        self.reasoning.clear()
+        self.reasoning.addItem("Provider default", "provider-default")
+        efforts = entry.reasoning_efforts if entry is not None else ()
+        for effort in efforts:
+            self.reasoning.addItem(effort.capitalize(), effort)
+        preferred = entry.minimum_reasoning_effort if entry is not None else ""
+        if selected == self._original_settings.model:
+            preferred = self._original_settings.reasoning_effort or preferred
+        if not preferred:
+            preferred = "provider-default"
+        if preferred and self.reasoning.findData(preferred) < 0:
+            self.reasoning.addItem(preferred.capitalize(), preferred)
+        index = self.reasoning.findData(preferred)
+        self.reasoning.setCurrentIndex(max(0, index))
+        self.reasoning.blockSignals(False)
 
     def _analyze_book(self, *_args):
         source = self._input_paths.get(self.input_format.currentText())
@@ -368,6 +436,7 @@ class RunDialog(QDialog):
                 chunking_strategy=self.chunking.currentText(),
                 max_tokens=self.max_tokens.value(),
                 limit_units=self.limit_units(),
+                minimum_unit_characters=self.minimum_characters.value(),
             )
         except Exception as exc:
             self._analysis = None
@@ -382,15 +451,17 @@ class RunDialog(QDialog):
         if item is None:
             return
         cost = item.estimated_cost(self.input_price.value(), self.output_price.value())
-        waves = (item.request_count + self.concurrency.value() - 1) // self.concurrency.value()
+        concurrency = self.concurrency.value() or max(1, item.request_count)
+        waves = (item.request_count + concurrency - 1) // concurrency
         self.analysis_summary.setText(
             f"<b>{item.unit_count:,} units</b>  ·  {item.request_count:,} requests  ·  "
-            f"{waves:,} parallel waves  ·  <b>~${cost:.4f}</b>"
+            f"{waves:,} parallel waves  ·  <b>~${cost:.4f}</b> incl. buffer"
         )
         self.analysis_tokens.setText(
             f"Estimated {item.estimated_input_tokens:,} input + "
             f"{item.estimated_output_tokens:,} output tokens. Actual time and cost "
-            "depend on model output, retries, and provider load."
+            "depend on model output, reasoning, retries, and provider load. "
+            "Cost includes a 70% contingency based on completed-book results."
         )
         self.analysis_distribution.setText(
             f"{item.minimum_tokens:,} min  ·  {item.median_tokens:,} median  ·  "

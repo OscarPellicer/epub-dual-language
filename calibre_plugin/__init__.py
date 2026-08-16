@@ -54,6 +54,7 @@ class EpubDualLanguagePlugin(InterfaceActionBase):
         parser.add_argument("output_epub")
         parser.add_argument("target_language")
         parser.add_argument("--limit-units", type=int, default=10)
+        parser.add_argument("--overwrite", action="store_true")
         options = parser.parse_args(plugin_cli_arguments(args, self.name))
 
         from pathlib import Path
@@ -69,6 +70,7 @@ class EpubDualLanguagePlugin(InterfaceActionBase):
                 limit_units=options.limit_units,
                 dry_run=True,
             ),
+            overwrite=options.overwrite,
         )
         print(f"Wrote {result.output_path}")
         print(f"Translated units: {result.translated_units}")

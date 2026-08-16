@@ -15,6 +15,8 @@ class ModelCatalogEntry:
     name: str
     input_price_per_million: float
     output_price_per_million: float
+    minimum_reasoning_effort: str | None = None
+    reasoning_efforts: tuple[str, ...] = ()
 
 
 _CACHE_LOCK = Lock()
@@ -50,12 +52,21 @@ def fetch_openrouter_models(timeout_seconds: float = 5) -> list[ModelCatalogEntr
             continue
         model_id = str(item.get("id", "")).strip()
         if model_id:
+            reasoning = item.get("reasoning") or {}
+            reasoning_efforts = _reasoning_efforts(
+                reasoning.get("supported_efforts"),
+                mandatory=bool(reasoning.get("mandatory")),
+            )
             entries.append(
                 ModelCatalogEntry(
                     id=model_id,
                     name=str(item.get("name", model_id)),
                     input_price_per_million=prompt,
                     output_price_per_million=completion,
+                    minimum_reasoning_effort=(
+                        reasoning_efforts[0] if reasoning_efforts else None
+                    ),
+                    reasoning_efforts=reasoning_efforts,
                 )
             )
     entries = sorted(entries, key=lambda entry: entry.id.casefold())
@@ -64,3 +75,37 @@ def fetch_openrouter_models(timeout_seconds: float = 5) -> list[ModelCatalogEntr
     with _CACHE_LOCK:
         _CACHE = (time.monotonic(), entries)
     return list(entries)
+
+
+def minimum_reasoning_effort_for_model(
+    model_id: str, *, timeout_seconds: float = 5
+) -> str | None:
+    """Return the cheapest reasoning effort advertised for a model, if any."""
+    for entry in fetch_openrouter_models(timeout_seconds=timeout_seconds):
+        if entry.id == model_id:
+            return entry.minimum_reasoning_effort
+    return None
+
+
+def _minimum_reasoning_effort(efforts, *, mandatory: bool) -> str | None:
+    normalized = _reasoning_efforts(efforts, mandatory=mandatory)
+    return normalized[0] if normalized else None
+
+
+def _reasoning_efforts(efforts, *, mandatory: bool) -> tuple[str, ...]:
+    if not isinstance(efforts, list) or not efforts:
+        return ()
+    # OpenRouter advertises efforts from highest to lowest. Reverse that list so
+    # the first item is the minimum, without assuming that effort labels are a
+    # fixed vocabulary. Preserve new provider-defined labels verbatim.
+    advertised = []
+    seen = set()
+    for raw_effort in efforts:
+        effort = str(raw_effort).strip()
+        key = effort.casefold()
+        if effort and key not in seen and not (mandatory and key == "none"):
+            advertised.append(effort)
+            seen.add(key)
+    if not mandatory and "none" not in seen:
+        advertised.append("none")
+    return tuple(reversed(advertised))

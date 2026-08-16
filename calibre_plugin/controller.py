@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Iterable
 
 try:
@@ -18,6 +19,34 @@ PROVIDER_PRESET_DEFAULTS = {
     "openai": ("OpenAI", "https://api.openai.com/v1"),
     "ollama": ("Ollama", "http://localhost:11434/v1"),
 }
+
+
+def next_dual_title(source_title: str, target_language: str, existing_titles) -> str:
+    """Return the first free Calibre title in the Dual language vN series."""
+    existing = tuple(str(title) for title in existing_titles)
+    base = f"{source_title} (Dual {target_language})"
+    if base.casefold() not in {title.casefold() for title in existing}:
+        return base
+    pattern = re.compile(
+        rf"^{re.escape(source_title)} \(Dual {re.escape(target_language)} v(\d+)\)$",
+        re.IGNORECASE,
+    )
+    versions = [
+        int(match.group(1))
+        for title in existing
+        if (match := pattern.match(title))
+    ]
+    return f"{source_title} (Dual {target_language} v{max([1, *versions]) + 1})"
+
+
+def next_versioned_path(output: Path) -> Path:
+    """Return the first unused `name vN.ext` path after an existing output."""
+    version = 2
+    while True:
+        candidate = output.with_name(f"{output.stem} v{version}{output.suffix}")
+        if not candidate.exists():
+            return candidate
+        version += 1
 
 
 def provider_preset_defaults(preset: str) -> tuple[str, str] | None:
@@ -72,7 +101,14 @@ def provider_from_settings(settings, api_key: str | None) -> ProviderConfig:
             base_url=settings.base_url,
             **common,
         )
-    return ProviderConfig.openrouter(**common)
+    return ProviderConfig.openrouter(
+        **common,
+        reasoning_effort=(
+            None
+            if settings.reasoning_effort in {"", "provider-default"}
+            else settings.reasoning_effort
+        ),
+    )
 
 
 def saved_key_for_settings(settings) -> str | None:
@@ -101,6 +137,7 @@ def options_from_settings(settings, *, dry_run: bool = False, limit_units: int |
         chunking_strategy=settings.chunking_strategy,
         max_tokens=settings.max_tokens,
         max_concurrency=settings.max_concurrency,
+        minimum_unit_characters=settings.minimum_unit_characters,
         limit_units=limit_units,
         dry_run=dry_run,
     )

@@ -17,6 +17,16 @@ OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 GENERIC_API_KEY_ENV = "EPUB_TRANSLATOR_API_KEY"
 
 
+def is_openrouter_batch_model(
+    provider: "ProviderConfig", model: str | None = None
+) -> bool:
+    """Return whether a provider selects OpenRouter's asynchronous-only suffix."""
+    return (
+        provider.base_url == OPENROUTER_BASE_URL
+        and (model or provider.model).strip().lower().endswith(":batch")
+    )
+
+
 def normalize_base_url(value: str) -> str:
     """Return a provider base URL without a duplicated chat endpoint."""
     value = value.strip()
@@ -46,6 +56,7 @@ class ProviderConfig:
     extra_headers: Mapping[str, str] = field(default_factory=dict)
     timeout_seconds: int = 120
     retries: int = 3
+    reasoning_effort: str | None = None
     api_key_env_var: str = GENERIC_API_KEY_ENV
     requires_api_key: bool = True
 
@@ -59,6 +70,11 @@ class ProviderConfig:
             raise ValueError("Provider timeout must be at least 1 second.")
         if self.retries < 1:
             raise ValueError("Provider retry count must be at least 1.")
+        if self.reasoning_effort is not None:
+            effort = str(self.reasoning_effort).strip()
+            if not effort:
+                raise ValueError("Reasoning effort must not be blank.")
+            object.__setattr__(self, "reasoning_effort", effort)
         headers = dict(self.extra_headers)
         protected_headers = {
             "authorization",
@@ -83,6 +99,7 @@ class ProviderConfig:
         fallback_model: str | None = None,
         timeout_seconds: int = 120,
         retries: int = 3,
+        reasoning_effort: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> "ProviderConfig":
         return cls(
@@ -93,6 +110,7 @@ class ProviderConfig:
             fallback_model=fallback_model,
             timeout_seconds=timeout_seconds,
             retries=retries,
+            reasoning_effort=reasoning_effort,
             extra_headers=extra_headers or {},
             api_key_env_var=OPENROUTER_API_KEY_ENV,
         )
@@ -106,6 +124,7 @@ class ProviderConfig:
         fallback_model: str | None = None,
         timeout_seconds: int = 120,
         retries: int = 3,
+        reasoning_effort: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> "ProviderConfig":
         return cls(
@@ -116,6 +135,7 @@ class ProviderConfig:
             fallback_model=fallback_model,
             timeout_seconds=timeout_seconds,
             retries=retries,
+            reasoning_effort=reasoning_effort,
             extra_headers=extra_headers or {},
             api_key_env_var=OPENAI_API_KEY_ENV,
         )
@@ -133,6 +153,7 @@ class ProviderConfig:
         timeout_seconds: int = 120,
         retries: int = 3,
         requires_api_key: bool = False,
+        reasoning_effort: str | None = None,
     ) -> "ProviderConfig":
         return cls(
             display_name=display_name,
@@ -144,6 +165,7 @@ class ProviderConfig:
             timeout_seconds=timeout_seconds,
             retries=retries,
             requires_api_key=requires_api_key,
+            reasoning_effort=reasoning_effort,
         )
 
 
@@ -175,7 +197,8 @@ class TranslationOptions:
     translator_notes: bool = True
     chunking_strategy: str = "tokens"
     max_tokens: int = 4000
-    max_concurrency: int = 3
+    max_concurrency: int = 0
+    minimum_unit_characters: int = 0
     limit_units: int | None = None
     dry_run: bool = False
 
@@ -196,8 +219,10 @@ class TranslationOptions:
             raise ValueError("Sentences per unit must be at least 1.")
         if self.max_tokens < 1:
             raise ValueError("Maximum token estimate must be at least 1.")
-        if self.max_concurrency < 1:
-            raise ValueError("Maximum concurrency must be at least 1.")
+        if self.max_concurrency < 0:
+            raise ValueError("Maximum concurrency cannot be negative.")
+        if self.minimum_unit_characters < 0:
+            raise ValueError("Minimum unit characters cannot be negative.")
         if self.limit_units is not None and self.limit_units < 1:
             raise ValueError("Sample limit must be at least 1.")
 
