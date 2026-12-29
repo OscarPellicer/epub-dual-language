@@ -438,7 +438,10 @@ class OpenRouterClient:
         if status in TRANSIENT_HTTP_STATUSES:
             message = f"{self.config.display_name} HTTP {status}: {summary}"
             retry_after = _retry_after_seconds(response)
-            if status == 429 and retry_after is not None:
+            # Anthropic rate limits can arrive without a Retry-After header.
+            if status == 429 and (
+                retry_after is not None or _is_rate_limit_error(response)
+            ):
                 raise ThrottledOpenRouterError(message, retry_after)
             raise TransientOpenRouterError(message)
         raise FatalOpenRouterError(
@@ -741,6 +744,14 @@ def _retry_after_seconds(response: Any) -> float | None:
         return max(1.0, float(headers.get("Retry-After")))
     except (TypeError, ValueError):
         return None
+
+
+def _is_rate_limit_error(response: Any) -> bool:
+    try:
+        error = response.json()["error"]
+        return "rate_limit_error" in (error.get("type"), error.get("code"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def _report(message: str) -> None:

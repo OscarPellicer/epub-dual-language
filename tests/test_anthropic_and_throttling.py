@@ -94,6 +94,13 @@ def test_in_flight_402_waits_without_using_attempts(slept) -> None:
     assert sum(slept) > 60
 
 
+def test_claude_rate_limit_without_retry_after_waits(slept) -> None:
+    limited = Response(429, {"error": {"type": "rate_limit_error"}})
+    client = client_with([limited] * 4 + [claude_reply()], claude(retries=1))
+    assert client.translate_batch(["Bonjour"], "English") == ["Hello"]
+    assert sum(slept) > 20
+
+
 def test_other_402_stops_with_billing_message(slept) -> None:
     client = client_with([Response(402, {"error": {"code": 402}})])
     with pytest.raises(FatalOpenRouterError, match="credit balance"):

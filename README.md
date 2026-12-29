@@ -230,6 +230,22 @@ Gemini 3.7 Flash cost $0.023 for the same request. Sonnet 5.6 at
 `medium` was the only setup that both judges clearly preferred. The sample is small, so
 treat narrow differences as ties.
 
+The comparison was repeated with new translations into Spanish (Spain):
+
+| Claude model (reasoning) | GPT-5.6 Terra | Claude Opus 5.6 | Cost per full request |
+|---|---:|---:|---:|
+| Haiku 5.5 (`low`) | 17 / 31 / 2 | 7 / 43 / 0 | $0.009 |
+| Haiku 5.5 (`medium`) | 14 / 34 / 2 | 2 / 47 / 1 | $0.010 |
+| Sonnet 5.6 (`low`) | 28 / 15 / 7 | 31 / 17 / 2 | $0.106 |
+| Sonnet 5.6 (`medium`) | 28 / 15 / 7 | 34 / 16 / 0 | $0.106 |
+| Opus 5.6 (`low`) | 23 / 19 / 8 | 33 / 15 / 2 | $0.206 |
+| Opus 5.6 (`medium`) | 31 / 10 / 9 | 33 / 16 / 1 | $0.208 |
+| Fable 5.2 (`low`) | 23 / 22 / 5 | 31 / 19 / 0 | $0.401 |
+| Fable 5.2 (`medium`) | 25 / 20 / 5 | 34 / 14 / 2 | $0.404 |
+
+Gemini 3.7 Flash cost $0.025 for the same Spanish request. Both judges preferred
+Sonnet and Opus to Gemini, and Gemini to Haiku. Sonnet costs about half as much as Opus.
+
 OpenRouter's asynchronous Batch API was also tested but is deliberately not exposed
 in the plugin. Two six-request Gemini 3.7 jobs took 5 minutes 12 seconds and 5 minutes
 28 seconds, while OpenRouter advertises only a 24-hour completion window. More
