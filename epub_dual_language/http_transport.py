@@ -31,8 +31,9 @@ class _RejectRedirects(HTTPRedirectHandler):
 
 
 class Response:
-    def __init__(self, status_code: int, body: bytes):
+    def __init__(self, status_code: int, body: bytes, headers=None):
         self.status_code = status_code
+        self.headers = headers if headers is not None else {}
         self.ok = 200 <= status_code < 300
         self.text = body.decode("utf-8", errors="replace")
 
@@ -57,9 +58,9 @@ def post(
     try:
         opener = build_opener() if allow_redirects else build_opener(_RejectRedirects)
         with opener.open(request, timeout=timeout) as response:
-            return Response(response.status, response.read())
+            return Response(response.status, response.read(), response.headers)
     except HTTPError as exc:
-        return Response(exc.code, exc.read())
+        return Response(exc.code, exc.read(), exc.headers)
     except TimeoutError as exc:
         raise TransportTimeoutError(str(exc)) from exc
     except URLError as exc:

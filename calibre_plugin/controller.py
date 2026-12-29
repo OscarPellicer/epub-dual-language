@@ -17,6 +17,7 @@ except ImportError:  # See calibre_plugin/build.py.
 PROVIDER_PRESET_DEFAULTS = {
     "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1"),
     "openai": ("OpenAI", "https://api.openai.com/v1"),
+    "anthropic": ("Anthropic", "https://api.anthropic.com/v1"),
     "ollama": ("Ollama", "http://localhost:11434/v1"),
 }
 
@@ -86,8 +87,15 @@ def provider_from_settings(settings, api_key: str | None) -> ProviderConfig:
         timeout_seconds=settings.timeout_seconds,
         retries=settings.retries,
     )
+    reasoning_effort = (
+        None
+        if settings.reasoning_effort in {"", "provider-default"}
+        else settings.reasoning_effort
+    )
     if settings.provider_preset == "openai":
         return ProviderConfig.openai(**common)
+    if settings.provider_preset == "anthropic":
+        return ProviderConfig.anthropic(**common, reasoning_effort=reasoning_effort)
     if settings.provider_preset == "ollama":
         return ProviderConfig.custom(
             display_name="Ollama",
@@ -101,14 +109,7 @@ def provider_from_settings(settings, api_key: str | None) -> ProviderConfig:
             base_url=settings.base_url,
             **common,
         )
-    return ProviderConfig.openrouter(
-        **common,
-        reasoning_effort=(
-            None
-            if settings.reasoning_effort in {"", "provider-default"}
-            else settings.reasoning_effort
-        ),
-    )
+    return ProviderConfig.openrouter(**common, reasoning_effort=reasoning_effort)
 
 
 def saved_key_for_settings(settings) -> str | None:

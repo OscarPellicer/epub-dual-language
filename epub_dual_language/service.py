@@ -72,6 +72,8 @@ class TranslationService:
 
         client = None if options.dry_run else self._make_client(provider)
         cancellation = cancellation or CancellationToken()
+        if client is not None:
+            client.cancellation = cancellation
 
         with tempfile.TemporaryDirectory(prefix="epub-dual-language-") as work_dir:
             work = Path(work_dir)

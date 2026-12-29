@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -13,6 +14,10 @@ from .epub_validation import output_path_for
 
 
 DEFAULT_MODEL = "google/gemini-3.7-flash"
+DEFAULT_MODELS = {
+    "openrouter": DEFAULT_MODEL,
+    "anthropic": "claude-sonnet-5-6",
+}
 DEFAULT_CHUNKING = "tokens"
 DEFAULT_MAX_TOKENS = 4000
 DEFAULT_LAYOUT = "paragraph"
@@ -32,7 +37,7 @@ def load_environment() -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="epub-dual-language",
-        description="Create a dual-language ebook using OpenRouter translations.",
+        description="Create a dual-language ebook using OpenRouter or Claude translations.",
     )
     parser.add_argument("input_epub", type=Path, help="Path to the source ebook.")
     parser.add_argument(
@@ -58,7 +63,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Path to ebook-convert or its containing Calibre directory.",
     )
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model name.")
+    parser.add_argument(
+        "--provider",
+        choices=tuple(DEFAULT_MODELS),
+        default="openrouter",
+        help="Service that translates the book. Default: openrouter.",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=(
+            "Model name for the selected provider. Defaults: "
+            + ", ".join(f"{model} ({name})" for name, model in DEFAULT_MODELS.items())
+            + "."
+        ),
+    )
     parser.add_argument(
         "--reasoning-effort",
         default="auto",
@@ -81,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--api-timeout",
         type=int,
         default=120,
-        help="Timeout in seconds for each OpenRouter request.",
+        help="Timeout in seconds for each API request.",
     )
     parser.add_argument(
         "--chunking",
@@ -145,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Write a sample EPUB without calling OpenRouter.",
+        help="Write a sample EPUB without calling the API.",
     )
     return parser
 
@@ -154,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     load_environment()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.model == DEFAULT_MODEL:
+        args.model = DEFAULT_MODELS[args.provider]
 
     if not args.input_epub.exists():
         parser.error(f"Input book does not exist: {args.input_epub}")
@@ -185,37 +206,38 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not args.dry_run and args.reasoning_effort == "auto":
         try:
-            from .model_catalog import minimum_reasoning_effort_for_model
+            from .model_catalog import anthropic_model, minimum_reasoning_effort_for_model
 
-            reasoning_effort = minimum_reasoning_effort_for_model(
-                args.model, timeout_seconds=5
-            )
+            if args.provider == "anthropic":
+                entry = anthropic_model(args.model)
+                reasoning_effort = entry.minimum_reasoning_effort if entry else None
+            else:
+                reasoning_effort = minimum_reasoning_effort_for_model(
+                    args.model, timeout_seconds=5
+                )
         except Exception as exc:
             print(
                 "Warning: could not determine the model's minimum reasoning "
                 f"setting ({type(exc).__name__}); provider defaults will apply."
             )
-    provider = ProviderConfig.openrouter(
+    common = dict(
         api_key=None,
         model=args.model,
         fallback_model=args.fallback_model,
         timeout_seconds=args.api_timeout,
         retries=args.api_attempts,
         reasoning_effort=reasoning_effort,
-        extra_headers=OPENROUTER_ATTRIBUTION_HEADERS,
     )
+    if args.provider == "anthropic":
+        provider = ProviderConfig.anthropic(**common)
+    else:
+        provider = ProviderConfig.openrouter(
+            **common, extra_headers=OPENROUTER_ATTRIBUTION_HEADERS
+        )
     api_key, _source = resolve_api_key(provider)
-    provider = ProviderConfig.openrouter(
-        api_key=api_key,
-        model=args.model,
-        fallback_model=args.fallback_model,
-        timeout_seconds=args.api_timeout,
-        retries=args.api_attempts,
-        reasoning_effort=reasoning_effort,
-        extra_headers=OPENROUTER_ATTRIBUTION_HEADERS,
-    )
+    provider = replace(provider, api_key=api_key)
     if not args.dry_run and not api_key:
-        parser.error("OPENROUTER_API_KEY is required in .env or the environment.")
+        parser.error(f"{provider.api_key_env_var} is required in .env or the environment.")
 
     options = TranslationOptions(
         source_language=args.source_language,
@@ -291,9 +313,9 @@ def main(argv: list[str] | None = None) -> int:
             f"{result.completion_tokens} output"
         )
     print(
-        f"Provider-reported cost: ${result.cost_usd:.4f}"
+        f"Cost: ${result.cost_usd:.4f}"
         if result.cost_usd is not None
-        else "Provider-reported cost: unavailable"
+        else "Cost: not reported by the provider"
     )
     return 0
 

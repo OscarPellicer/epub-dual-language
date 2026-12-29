@@ -197,6 +197,13 @@ class EpubDualLanguageAction(InterfaceAction):
                     "OpenRouter catalog unavailable; enter a model ID manually. "
                     f"Translation is unaffected. ({type(exc).__name__})"
                 )
+        elif settings.provider_preset == "anthropic":
+            try:
+                from epub_dual_language.model_catalog import ANTHROPIC_MODELS
+            except ImportError:
+                from .core.model_catalog import ANTHROPIC_MODELS
+            model_catalog = list(ANTHROPIC_MODELS)
+            catalog_status = "Claude models with list prices; other model IDs can be typed in."
         dialog = RunDialog(
             settings,
             tuple(available_inputs),
@@ -648,8 +655,8 @@ def _result_summary(result):
             f"{result.completion_tokens:,} output"
         )
     lines.append(
-        f"Provider-reported cost: ${result.cost_usd:.4f}"
+        f"Cost: ${result.cost_usd:.4f}"
         if result.cost_usd is not None
-        else "Provider-reported cost: unavailable"
+        else "Cost: not reported by the provider"
     )
     return "\n".join(lines)

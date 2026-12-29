@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sys
 import time
 from dataclasses import dataclass
@@ -11,7 +12,10 @@ try:
 except ImportError:  # Calibre does not ship requests in all supported releases.
     requests = None  # type: ignore[assignment]
 
+from .chunking import estimate_tokens
+from .model_catalog import anthropic_model
 from .models import (
+    CancellationToken,
     OPENROUTER_BASE_URL,
     ProviderConfig,
     UsageTotals,
@@ -29,7 +33,12 @@ from .http_transport import (
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 TRANSLATION_ERROR_TEXT = "[TRANSLATION ERROR: This passage could not be translated.]"
-TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504, 529}
+ANTHROPIC_VERSION = "2026-10-21"
+# Throttled requests were never processed, so they wait for capacity instead of
+# using up the attempts reserved for real failures.
+MAX_THROTTLE_WAIT_SECONDS = 15 * 60
+MAX_THROTTLE_DELAY_SECONDS = 30.0
 
 
 class OpenRouterError(RuntimeError):
@@ -38,6 +47,14 @@ class OpenRouterError(RuntimeError):
 
 class TransientOpenRouterError(OpenRouterError):
     """A temporary transport or service failure that may succeed on retry."""
+
+
+class ThrottledOpenRouterError(TransientOpenRouterError):
+    """The provider asked us to wait: a rate limit or a full in-flight budget."""
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class FatalOpenRouterError(OpenRouterError):
@@ -55,6 +72,27 @@ class BatchTranslationError(OpenRouterError):
     ) -> None:
         super().__init__(message)
         self.partial_translations = partial_translations or {}
+
+
+TRANSLATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "translations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "text": {"type": "string"},
+                },
+                "required": ["id", "text"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["translations"],
+    "additionalProperties": False,
+}
 
 
 @dataclass(frozen=True)
@@ -93,6 +131,7 @@ class OpenRouterClient:
         self.config = config
         self._http_post = http_post
         self.usage = UsageTotals()
+        self.cancellation: CancellationToken | None = None
 
     def translate_batch(
         self,
@@ -265,7 +304,10 @@ class OpenRouterClient:
         model: str | None = None,
     ) -> dict[int, str]:
         attempts = max(1, self.config.retries)
-        for attempt in range(1, attempts + 1):
+        attempt = 1
+        throttle_count = 0
+        throttle_deadline: float | None = None
+        while True:
             try:
                 return self._request_batch_once(
                     texts,
@@ -275,18 +317,44 @@ class OpenRouterClient:
                     book_context,
                     model=model,
                 )
+            except ThrottledOpenRouterError as exc:
+                now = time.monotonic()
+                if throttle_deadline is None:
+                    throttle_deadline = now + MAX_THROTTLE_WAIT_SECONDS
+                if now >= throttle_deadline:
+                    raise FatalOpenRouterError(
+                        f"{self.config.display_name} kept throttling requests for "
+                        f"{MAX_THROTTLE_WAIT_SECONDS // 60} minutes: {exc} "
+                        "Lower 'Parallel requests' in the advanced settings."
+                    ) from exc
+                delay = exc.retry_after or 2.0 * 2 ** min(throttle_count, 4)
+                delay = min(delay, MAX_THROTTLE_DELAY_SECONDS)
+                throttle_count += 1
+                # Jitter stops the parallel requests from all returning at once.
+                self._wait(delay * random.uniform(0.75, 1.25))
             except TransientOpenRouterError as exc:
                 if attempt == attempts:
                     raise FatalOpenRouterError(
-                        f"OpenRouter remained unavailable after {attempts} attempt(s): {exc}"
+                        f"{self.config.display_name} remained unavailable after {attempts} attempt(s): {exc}"
                     ) from exc
                 delay = 2 ** (attempt - 1)
                 _report(
-                    f"Temporary OpenRouter failure on attempt {attempt}/{attempts}: "
+                    f"Temporary {self.config.display_name} failure on attempt {attempt}/{attempts}: "
                     f"{exc}. Retrying in {delay}s."
                 )
-                time.sleep(delay)
-        raise AssertionError("Retry loop exited unexpectedly.")
+                self._wait(delay)
+                attempt += 1
+
+    def _wait(self, seconds: float) -> None:
+        """Sleep in short steps so that cancelling a run takes effect promptly."""
+        while seconds > 0:
+            if self.cancellation is not None:
+                self.cancellation.raise_if_cancelled()
+            step = min(seconds, 1.0)
+            time.sleep(step)
+            seconds -= step
+        if self.cancellation is not None:
+            self.cancellation.raise_if_cancelled()
 
     def _request_batch_once(
         self,
@@ -307,37 +375,19 @@ class OpenRouterClient:
             model=model,
         )
         response = self._post_json(payload)
-        if response.status_code in TRANSIENT_HTTP_STATUSES:
-            summary = sanitize_diagnostics(
-                _response_error_summary(response), [self.config.api_key]
-            )
-            raise TransientOpenRouterError(
-                f"{self.config.display_name} HTTP {response.status_code}: "
-                f"{summary}"
-            )
-        if not response.ok:
-            summary = sanitize_diagnostics(
-                _response_error_summary(response), [self.config.api_key]
-            )
-            raise FatalOpenRouterError(
-                f"{self.config.display_name} rejected the request with HTTP "
-                f"{response.status_code}: "
-                f"{summary}"
-            )
+        self._raise_for_status(response, "request")
 
         try:
             response_data = response.json()
-            choice = response_data["choices"][0]
-            content = choice["message"]["content"]
+            content, finish_reason = self._read_completion(response_data)
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise FatalOpenRouterError(
                 f"{self.config.display_name} returned an unexpected API response structure."
             ) from exc
         usage = response_data.get("usage")
         if isinstance(usage, dict):
-            self.usage.add(usage)
+            self.usage.add(self._usage_with_cost(usage, payload["model"]))
 
-        finish_reason = choice.get("finish_reason", "unknown")
         try:
             translations = parse_translation_response(
                 content,
@@ -365,27 +415,65 @@ class OpenRouterClient:
                 )
         return translations
 
-    def test_connection(self) -> None:
-        """Perform a minimal chat-completions validation without model listing."""
-        response = self._post_json(
-            {
-                "model": self.config.model,
-                "messages": [{"role": "user", "content": "Respond with OK."}],
-                "max_tokens": 1,
-                "temperature": 0,
-            }
+    def _raise_for_status(self, response: Any, action: str) -> None:
+        if response.ok:
+            return
+        status = response.status_code
+        summary = sanitize_diagnostics(
+            _response_error_summary(response), [self.config.api_key or ""]
         )
-        if response.status_code in TRANSIENT_HTTP_STATUSES:
-            raise TransientOpenRouterError(
-                f"{self.config.display_name} HTTP {response.status_code}: "
-                f"{sanitize_diagnostics(_response_error_summary(response), [self.config.api_key])}"
+        reason = _error_reason(response)
+        if status == 402 and reason == "in_flight_budget_exhausted":
+            raise ThrottledOpenRouterError(
+                "too many requests in flight for the current credit balance "
+                f"(HTTP {status}, {reason}).",
+                _retry_after_seconds(response),
             )
-        if not response.ok:
+        if status == 402 or reason == "enforced_spend_limit_reached":
             raise FatalOpenRouterError(
-                f"{self.config.display_name} rejected the connection test with HTTP "
-                f"{response.status_code}: "
-                f"{sanitize_diagnostics(_response_error_summary(response), [self.config.api_key])}"
+                f"{self.config.display_name} refused the {action} for billing reasons "
+                f"(HTTP {status}: {summary}). Check the credit balance and spending "
+                "limits of this API key."
             )
+        if status in TRANSIENT_HTTP_STATUSES:
+            message = f"{self.config.display_name} HTTP {status}: {summary}"
+            retry_after = _retry_after_seconds(response)
+            if status == 429 and retry_after is not None:
+                raise ThrottledOpenRouterError(message, retry_after)
+            raise TransientOpenRouterError(message)
+        raise FatalOpenRouterError(
+            f"{self.config.display_name} rejected the {action} with HTTP "
+            f"{status}: {summary}"
+        )
+
+    def _read_completion(self, data: dict) -> tuple[str, str]:
+        """Return the reply text and why the model stopped."""
+        choice = data["choices"][0]
+        return choice["message"]["content"], choice.get("finish_reason", "unknown")
+
+    def _usage_with_cost(self, usage: dict, model: str) -> dict:
+        return usage
+
+    def _connection_test_payload(self) -> dict:
+        return {
+            "model": self.config.model,
+            "messages": [{"role": "user", "content": "Respond with OK."}],
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+
+    def test_connection(self) -> None:
+        """Perform a minimal validation request without model listing."""
+        response = self._post_json(self._connection_test_payload())
+        self._raise_for_status(response, "connection test")
+
+    def _endpoint(self) -> str:
+        return normalize_base_url(self.config.base_url) + "/chat/completions"
+
+    def _auth_headers(self) -> dict[str, str]:
+        if not self.config.api_key:
+            return {}
+        return {"Authorization": f"Bearer {self.config.api_key}"}
 
     def _post_json(self, payload: dict) -> Any:
         if self.config.requires_api_key and not self.config.api_key:
@@ -395,10 +483,9 @@ class OpenRouterClient:
         headers = {
             "Content-Type": "application/json",
         }
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        headers.update(self._auth_headers())
         headers.update(self.config.extra_headers)
-        endpoint = normalize_base_url(self.config.base_url) + "/chat/completions"
+        endpoint = self._endpoint()
         post = self._http_post or (requests.post if requests is not None else stdlib_post)
 
         try:
@@ -500,7 +587,20 @@ class OpenRouterClient:
                 "effort": reasoning_effort,
                 "exclude": True,
             }
+        if self.config.base_url == OPENROUTER_BASE_URL:
+            # Without a limit, OpenRouter reserves credit for the model's maximum
+            # output on every parallel request and rejects the excess with a 402.
+            payload["max_tokens"] = output_token_limit(texts, reasoning_effort)
         return payload
+
+
+def output_token_limit(texts: list[str], reasoning_effort: str | None = None) -> int:
+    """Return a generous output cap for a batch, including JSON and reasoning."""
+    source_tokens = sum(estimate_tokens(text) for text in texts)
+    limit = 4000 + 3 * source_tokens + 25 * len(texts)
+    if reasoning_effort not in {None, "none", "minimal", "low"}:
+        limit += 16000
+    return min(limit, 64000)
 
 
 def parse_translation_response(content: str, expected_count: int | None = None) -> dict[int, str]:
@@ -612,12 +712,35 @@ def _response_error_summary(response: requests.Response) -> str:
     if isinstance(data, dict):
         error = data.get("error")
         if isinstance(error, dict):
-            code = error.get("code")
+            code = error.get("code") or error.get("type")
             if isinstance(code, (str, int)):
                 return f"provider error code {code}"
         if isinstance(error, str) and len(error) <= 32 and " " not in error:
             return f"provider error {error}"
     return "provider returned an error response"
+
+
+def _error_reason(response: Any) -> str | None:
+    """Return the provider's machine-readable cause, if the error carries one."""
+    try:
+        error = response.json()["error"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(error, dict):
+        return None
+    for container, field_name in (("metadata", "reason"), ("details", "error_code")):
+        details = error.get(container)
+        if isinstance(details, dict) and isinstance(details.get(field_name), str):
+            return details[field_name]
+    return None
+
+
+def _retry_after_seconds(response: Any) -> float | None:
+    headers = getattr(response, "headers", None) or {}
+    try:
+        return max(1.0, float(headers.get("Retry-After")))
+    except (TypeError, ValueError):
+        return None
 
 
 def _report(message: str) -> None:
@@ -632,9 +755,78 @@ class OpenAICompatibleClient(OpenRouterClient):
     """
 
 
+class AnthropicClient(OpenAICompatibleClient):
+    """Claude Messages API client.
+
+    It speaks HTTP directly because the Calibre plugin runs in Calibre's bundled
+    Python, where the Anthropic SDK is not available.
+    """
+
+    def _endpoint(self) -> str:
+        return normalize_base_url(self.config.base_url) + "/messages"
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {
+            "x-api-key": self.config.api_key or "",
+            "anthropic-version": ANTHROPIC_VERSION,
+        }
+
+    def _build_payload(self, texts: list[str], *args: Any, **kwargs: Any) -> dict:
+        base = super()._build_payload(texts, *args, **kwargs)
+        model = base["model"]
+        system, user = base["messages"]
+        output_config: dict[str, Any] = {
+            "format": {"type": "json_schema", "schema": TRANSLATION_SCHEMA}
+        }
+        entry = anthropic_model(model)
+        effort = self.config.reasoning_effort if model == self.config.model else None
+        if effort is None and entry is not None:
+            effort = entry.minimum_reasoning_effort
+        if effort:
+            output_config["effort"] = effort
+        return {
+            "model": model,
+            "max_tokens": output_token_limit(texts, effort),
+            "system": system["content"],
+            "messages": [user],
+            "output_config": output_config,
+        }
+
+    def _connection_test_payload(self) -> dict:
+        return {
+            "model": self.config.model,
+            "messages": [{"role": "user", "content": "Respond with OK."}],
+            "max_tokens": 16,
+        }
+
+    def _read_completion(self, data: dict) -> tuple[str, str]:
+        if data.get("stop_reason") == "schema_enforcement_failed":
+            # Anthropic asks callers to discard this output; an empty reply makes
+            # the batch split and retry.
+            return "", "schema_enforcement_failed"
+        text = "".join(
+            block["text"] for block in data["content"] if block.get("type") == "text"
+        )
+        return text, data.get("stop_reason") or "unknown"
+
+    def _usage_with_cost(self, usage: dict, model: str) -> dict:
+        # The API reports tokens but not cost, so apply the listed prices.
+        entry = anthropic_model(model)
+        if entry is None:
+            return usage
+        cost = (
+            usage.get("input_tokens", 0) * entry.input_price_per_million
+            + usage.get("output_tokens", 0) * entry.output_price_per_million
+        ) / 1_000_000
+        return {**usage, "cost_usd": cost}
+
+
 def client_for_provider(
     provider: ProviderConfig,
     *,
     http_post: Any = None,
 ) -> OpenAICompatibleClient:
-    return OpenAICompatibleClient(provider, http_post=http_post)
+    client_type = (
+        AnthropicClient if provider.api_format == "anthropic" else OpenAICompatibleClient
+    )
+    return client_type(provider, http_post=http_post)

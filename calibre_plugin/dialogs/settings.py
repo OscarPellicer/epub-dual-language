@@ -104,13 +104,14 @@ class SettingsWidget(QWidget):
                 else ("Custom service", "http://localhost:8000/v1")
             ),
         }
-        for preset in ("openrouter", "openai", "ollama"):
+        for preset in ("openrouter", "openai", "anthropic", "ollama"):
             self._provider_profiles[preset] = provider_preset_defaults(preset)
         self.source = QLineEdit(self.settings.source_language)
         self.target = QLineEdit(self.settings.target_language)
         self.provider = QComboBox()
         self.provider.addItem("OpenRouter", "openrouter")
         self.provider.addItem("OpenAI", "openai")
+        self.provider.addItem("Anthropic (Claude)", "anthropic")
         self.provider.addItem("Ollama (local)", "ollama")
         self.provider.addItem("Custom OpenAI-compatible service", "custom")
         self.provider.setCurrentIndex(max(0, self.provider.findData(self.settings.provider_preset)))
@@ -231,7 +232,7 @@ class SettingsWidget(QWidget):
 
         help_label = QLabel(
             "Credentials come from the selected service: an OpenRouter key is for "
-            "OpenRouter, an OpenAI key is for OpenAI, and custom endpoints require "
+            "OpenRouter, an OpenAI key is for OpenAI, an Anthropic key is for Anthropic, and custom endpoints require "
             "credentials from that service. Local Ollama does not require a key. "
             "Keys are not assumed interchangeable. "
             "Environment variables override this saved key. A saved key is plain text "
@@ -282,6 +283,7 @@ class SettingsWidget(QWidget):
         default_models = {
             "openrouter": "google/gemini-3.7-flash",
             "openai": "gpt-5-mini",
+            "anthropic": "claude-sonnet-5-6",
             "ollama": "qwen3:8b",
             "custom": "",
         }
@@ -343,6 +345,7 @@ class SettingsWidget(QWidget):
         default_prices = {
             "openrouter": {"input": 0.5, "output": 3.0},
             "openai": {"input": 0.25, "output": 2.0},
+            "anthropic": {"input": 2.0, "output": 10.0},
             "ollama": {"input": 0.0, "output": 0.0},
             "custom": {"input": 0.0, "output": 0.0},
         }

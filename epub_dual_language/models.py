@@ -12,8 +12,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY"
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
+ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
 GENERIC_API_KEY_ENV = "EPUB_TRANSLATOR_API_KEY"
 
 
@@ -59,6 +61,7 @@ class ProviderConfig:
     reasoning_effort: str | None = None
     api_key_env_var: str = GENERIC_API_KEY_ENV
     requires_api_key: bool = True
+    api_format: str = "openai"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_url", normalize_base_url(self.base_url))
@@ -78,6 +81,7 @@ class ProviderConfig:
         headers = dict(self.extra_headers)
         protected_headers = {
             "authorization",
+            "x-api-key",
             "proxy-authorization",
             "cookie",
             "host",
@@ -138,6 +142,32 @@ class ProviderConfig:
             reasoning_effort=reasoning_effort,
             extra_headers=extra_headers or {},
             api_key_env_var=OPENAI_API_KEY_ENV,
+        )
+
+    @classmethod
+    def anthropic(
+        cls,
+        *,
+        api_key: str | None,
+        model: str,
+        fallback_model: str | None = None,
+        timeout_seconds: int = 120,
+        retries: int = 3,
+        reasoning_effort: str | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> "ProviderConfig":
+        return cls(
+            display_name="Anthropic",
+            base_url=ANTHROPIC_BASE_URL,
+            api_key=api_key,
+            model=model,
+            fallback_model=fallback_model,
+            timeout_seconds=timeout_seconds,
+            retries=retries,
+            reasoning_effort=reasoning_effort,
+            extra_headers=extra_headers or {},
+            api_key_env_var=ANTHROPIC_API_KEY_ENV,
+            api_format="anthropic",
         )
 
     @classmethod

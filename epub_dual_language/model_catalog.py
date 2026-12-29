@@ -19,6 +19,25 @@ class ModelCatalogEntry:
     reasoning_efforts: tuple[str, ...] = ()
 
 
+_CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+# Anthropic's Models API does not return prices, so the current models are listed
+# here (US dollars per million tokens). Any other model ID can still be typed in.
+ANTHROPIC_MODELS = tuple(
+    ModelCatalogEntry(model_id, name, input_price, output_price, "low", _CLAUDE_EFFORTS)
+    for model_id, name, input_price, output_price in (
+        ("claude-haiku-5-5", "Claude Haiku 5.5", 0.10, 0.50),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6", 2.0, 10.0),
+        ("claude-opus-5-6", "Claude Opus 5.6", 4.0, 20.0),
+        ("claude-fable-5-2", "Claude Fable 5.2", 8.0, 40.0),
+    )
+)
+
+
+def anthropic_model(model_id: str) -> ModelCatalogEntry | None:
+    return next((entry for entry in ANTHROPIC_MODELS if entry.id == model_id), None)
+
+
 _CACHE_LOCK = Lock()
 _CACHE: tuple[float, list[ModelCatalogEntry]] | None = None
 _CACHE_SECONDS = 30 * 60

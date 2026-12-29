@@ -33,7 +33,7 @@ These are two interfaces to one shared core, not two different translation produ
 ## Features
 
 - Accepts Calibre-supported input and output formats through an EPUB pivot.
-- Translates with OpenRouter, OpenAI, or custom OpenAI-compatible services.
+- Translates with OpenRouter, Anthropic (Claude), OpenAI, or custom OpenAI-compatible services.
 - Preserves the original EPUB container and stylesheet links.
 - Produces a separate dual-language edition with updated title and EPUB identifiers.
 - Supports paragraph or sentence interleaving.
@@ -98,6 +98,15 @@ When you call `epub-dual-language`, it loads `.env` from the current working dir
 An environment variable already set in your shell takes priority over the `.env` value.
 The repository's own `.env` is ignored by git.
 
+### Using Claude directly
+
+Set `ANTHROPIC_API_KEY` in the same way and pass `--provider anthropic`. The default
+Claude model is `claude-sonnet-5-6`:
+
+```bash
+epub-dual-language "path/to/book.epub" "English" --provider anthropic
+```
+
 ## Basic Usage
 
 ```bash
@@ -144,7 +153,8 @@ epub-dual-language INPUT_EPUB TARGET_LANGUAGE \
 
 Important options:
 
-- `--model`: primary OpenRouter model.
+- `--provider`: `openrouter` (default) or `anthropic`.
+- `--model`: primary model of the selected provider.
 - `--overwrite`: explicitly replace an existing output file. Without it, the CLI stops before contacting the API and asks you to choose another `--output` name or pass `--overwrite`.
 - `--reasoning-effort`: any effort label accepted by the selected model, or `provider-default`. Default: `auto`, which polls the catalog and chooses the lowest advertised level. Labels are not hard-coded, so newly introduced provider levels work without a release.
 - `--fallback-model`: optional model used only when one isolated passage fails with the primary model.
@@ -197,6 +207,28 @@ for the matched workload. Neither model won every passage: for example, 3.7 some
 softened a violent French idiom, while 3 Flash made other semantic, naturalness, and
 XHTML-preservation errors. The default therefore reflects the better aggregate result,
 not a claim that 3.7 is always superior.
+
+#### Claude compared with the default
+
+In December 2026, 50 passages from *Voyage au bout de la nuit*, *Le Rouge et le Noir*,
+*Drei Männer im Schnee*, *Momo*, and *Die Verwandlung* were
+translated into English and compared blind, in random order, with Gemini 3.7 Flash
+(`low`). GPT-5.6 Terra and Claude Opus 5.6 each judged every pair. Cells show passages
+won by Claude / won by Gemini / tied. The cost is for one full request (98 units);
+*Voyage au bout de la nuit* needs 65 requests.
+
+| Claude model (reasoning) | GPT-5.6 Terra | Claude Opus 5.6 | Cost per full request |
+|---|---:|---:|---:|
+| Haiku 5.5 (`low`) | 8 / 25 / 17 | 4 / 31 / 15 | $0.008 |
+| Haiku 5.5 (`medium`) | 16 / 18 / 16 | 4 / 32 / 14 | $0.009 |
+| Sonnet 5.6 (`low`) | 17 / 15 / 18 | 21 / 13 / 16 | $0.088 |
+| Sonnet 5.6 (`medium`) | 23 / 9 / 18 | 26 / 8 / 16 | $0.090 |
+| Opus 5.6 (`low`) | 17 / 15 / 18 | 21 / 13 / 16 | $0.175 |
+| Fable 5.2 (`low`) | 14 / 17 / 19 | 17 / 16 / 17 | $0.338 |
+
+Gemini 3.7 Flash cost $0.023 for the same request. Sonnet 5.6 at
+`medium` was the only setup that both judges clearly preferred. The sample is small, so
+treat narrow differences as ties.
 
 OpenRouter's asynchronous Batch API was also tested but is deliberately not exposed
 in the plugin. Two six-request Gemini 3.7 jobs took 5 minutes 12 seconds and 5 minutes
@@ -303,8 +335,10 @@ content filtering, and fatal API configuration errors.
 
 | Failure | Behavior |
 | --- | --- |
+| HTTP 402 because too many requests are in flight, or HTTP 429 with a `Retry-After` header | Wait and resend, for up to 15 minutes. These waits do not use up `--api-attempts`. |
+| Other HTTP 402 | Stop the run and report a billing problem. |
 | Connection error or timeout | Retry the same batch with exponential backoff. |
-| HTTP 408, 429, 500, 502, 503, or 504 | Retry the same batch with exponential backoff. |
+| HTTP 408, other 429, 500, 502, 503, 504, or 529 | Retry the same batch with exponential backoff. |
 | Truncated or malformed translation JSON | Keep every complete translation object that can be recovered, then request only unresolved items. |
 | `content_filter`, model `error`, or unusable model output | Split the unresolved batch in half immediately and continue recursively. |
 | One isolated passage still fails | Try `--fallback-model` when configured; otherwise insert an error placeholder and continue the EPUB. |
@@ -445,16 +479,18 @@ Current actions, and restart Calibre if requested.
 
 OpenRouter is the default/easiest setup. An OpenRouter key belongs to OpenRouter and is
 used with `https://openrouter.ai/api/v1`. An OpenAI key belongs to OpenAI and is used
-with `https://api.openai.com/v1`. A custom OpenAI-compatible endpoint requires
+with `https://api.openai.com/v1`. An Anthropic key belongs to Anthropic and is used
+with `https://api.anthropic.com/v1`. A custom OpenAI-compatible endpoint requires
 credentials only when that service requires them. Keys are not interchangeable unless
 the service explicitly says so.
 
-The settings screen provides four isolated provider presets:
+The settings screen provides five isolated provider presets:
 
 | Preset | Default endpoint | Initial model | Credentials |
 |---|---|---|---|
 | OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-3.7-flash` | OpenRouter key required |
 | OpenAI | `https://api.openai.com/v1` | `gpt-5-mini` | OpenAI key required |
+| Anthropic (Claude) | `https://api.anthropic.com/v1` | `claude-sonnet-5-6` | Anthropic key required |
 | Ollama (local) | `http://localhost:11434/v1` | `qwen3:8b` | Not required |
 | Custom | User supplied | User supplied | Optional, depending on service |
 
@@ -471,8 +507,8 @@ cached for 30 minutes, limited to a short timeout, and never attempted for the o
 presets. If it fails, the model field remains editable and translation is unaffected.
 
 The CLI preserves `OPENROUTER_API_KEY`. The plugin also supports, in precedence order,
-the selected provider's environment variable (`OPENROUTER_API_KEY` or
-`OPENAI_API_KEY`), `EPUB_TRANSLATOR_API_KEY`, and the saved plugin key. The API-key
+the selected provider's environment variable (`OPENROUTER_API_KEY`,
+`OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`), `EPUB_TRANSLATOR_API_KEY`, and the saved plugin key. The API-key
 field is masked, but a saved key is plain text in Calibre's local plugin configuration;
 use an environment variable if that is unacceptable. Keys and authorization headers
 are excluded from diagnostics.
